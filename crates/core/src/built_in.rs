@@ -63,7 +63,13 @@ impl ActionReject {
 #[async_trait]
 impl RecursiveExecutable for ActionReject {
     async fn exec_recursive(&self, ctx: &mut Context, _next: ChainWalker) -> PluginResult<()> {
+        // DNS responses must echo the question section. Without it, resolvers
+        // such as systemd-resolved reject the reply as malformed and retry.
+        let question = ctx.question().cloned();
         let mut resp = Message::response(ctx.query().id, OpCode::Query);
+        if let Some(q) = question {
+            resp.add_query(q);
+        }
         resp.metadata.response_code = self.rcode;
         ctx.set_response(Some(resp));
         // `reject` also terminates the whole query, including enclosing
@@ -230,6 +236,9 @@ mod tests {
         seq.exec(&mut ctx).await.unwrap();
         let resp = ctx.response().expect("should have response");
         assert_eq!(resp.response_code, ResponseCode::Refused);
+        assert_eq!(resp.queries.len(), 1);
+        assert_eq!(resp.queries[0].name().to_ascii(), "example.com.");
+        assert_eq!(resp.queries[0].query_type(), RecordType::A);
     }
 
     #[tokio::test]
@@ -244,6 +253,24 @@ mod tests {
         seq.exec(&mut ctx).await.unwrap();
         let resp = ctx.response().expect("should have response");
         assert_eq!(u16::from(resp.response_code), 3);
+        assert_eq!(resp.queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reject_zero_is_valid_nodata() {
+        let chain = vec![ChainNode {
+            label: "test".into(),
+            matchers: vec![],
+            executor: NodeExecutor::Recursive(Box::new(ActionReject::from_str_args("0").unwrap())),
+        }];
+        let seq = Sequence::new(chain);
+        let mut ctx = Context::new(make_query());
+        seq.exec(&mut ctx).await.unwrap();
+        let resp = ctx.response().expect("should have response");
+        assert_eq!(resp.response_code, ResponseCode::NoError);
+        assert!(resp.answers.is_empty());
+        assert_eq!(resp.queries.len(), 1);
+        assert_eq!(resp.queries[0].name().to_ascii(), "example.com.");
     }
 
     #[test]
