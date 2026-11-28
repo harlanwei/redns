@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -18,3 +18,8 @@ codegen-units = 1
 lto = "fat"
 strip = true
 panic = "abort"
+
+# mimalloc's C sources are compiled by `mimalloc-sys`; optimize them in debug
+# builds too, as recommended by Microsoft's Rust binding README.
+[profile.dev.package.mimalloc-sys]
+opt-level = 3

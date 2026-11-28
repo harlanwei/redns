@@ -11,11 +11,11 @@
     run: () => void;
   };
 
-  let { open, onClose, commands } = $props<{
+  let { open, onClose, commands } : {
     open: boolean;
     onClose: () => void;
     commands: PaletteCommand[];
-  }>();
+  } = $props();
 
   let query = $state('');
   let activeIndex = $state(0);

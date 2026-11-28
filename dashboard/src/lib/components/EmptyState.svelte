@@ -10,12 +10,12 @@
     title,
     description,
     action,
-  } = $props<{
+  } : {
     kind?: 'search' | 'clients' | 'server' | 'database' | 'clock' | 'inbox';
     title: string;
     description?: string;
     action?: Snippet;
-  }>();
+  } = $props();
 </script>
 
 <div class="empty-state-rich">

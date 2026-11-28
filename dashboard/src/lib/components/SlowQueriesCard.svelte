@@ -5,10 +5,10 @@
   import { formatProtocol, formatRelativeTime } from '../utils/dashboard';
   import ErrorAlert from './ErrorAlert.svelte';
 
-  let { onSelectLog, onReady = () => {} } = $props<{
+  let { onSelectLog, onReady = () => {} } : {
     onSelectLog: (log: DnsLogEntry) => void;
     onReady?: () => void;
-  }>();
+  } = $props();
 
   let slowQueries = $state<DnsLogEntry[]>([]);
   let loading = $state(true);

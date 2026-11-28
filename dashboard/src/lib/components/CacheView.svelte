@@ -4,7 +4,7 @@
   import type { CacheSnapshot } from '../types/dashboard';
   import ErrorAlert from './ErrorAlert.svelte';
 
-  let { onReady = () => {} } = $props<{ onReady?: () => void }>();
+  let { onReady = () => {} } : { onReady?: () => void } = $props();
 
   let caches = $state<CacheSnapshot[]>([]);
   let loading = $state(true);

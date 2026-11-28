@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fade } from 'svelte/transition';
 
-  let { message } = $props<{ message: string }>();
+  let { message } : { message: string } = $props();
 </script>
 
 <div class="mb-4 flex items-start gap-3 rounded-xl border border-danger/20 bg-danger-bg p-3.5" role="alert" transition:fade>

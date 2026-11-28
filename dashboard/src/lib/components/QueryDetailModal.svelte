@@ -3,10 +3,10 @@
   import type { DnsLogEntry } from '../types/dashboard';
   import { formatProtocol, formatPathStep, formatUpstream, parseAnswer } from '../utils/dashboard';
 
-  let { log, onClose } = $props<{
+  let { log, onClose } : {
     log: DnsLogEntry | null;
     onClose: () => void;
-  }>();
+  } = $props();
 
   let geoipData = $state<Record<string, { city: string | null; asn: string | null; isp: string | null; proxy: boolean | null; hosting: boolean | null }>>({});
 

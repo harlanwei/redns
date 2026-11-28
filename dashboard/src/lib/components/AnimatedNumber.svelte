@@ -5,11 +5,11 @@
    * Tweens between numeric values with an ease-out curve so stat cards count
    * up/down instead of snapping on refresh. Respects prefers-reduced-motion.
    */
-  let { value, decimals = 0, duration = 550 } = $props<{
+  let { value, decimals = 0, duration = 550 } : {
     value: number;
     decimals?: number;
     duration?: number;
-  }>();
+  } = $props();
 
   let display = $state(0);
   let current = 0;

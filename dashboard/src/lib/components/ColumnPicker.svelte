@@ -8,11 +8,11 @@
    * Dropdown for toggling log-table column visibility. The `query` column is
    * locked so the table always has a primary column.
    */
-  let { columns, visible, onToggle } = $props<{
+  let { columns, visible, onToggle } : {
     columns: ColumnDef[];
     visible: LogColumnId[];
     onToggle: (id: LogColumnId) => void;
-  }>();
+  } = $props();
 
   let open = $state(false);
   let rootEl = $state<HTMLDivElement | null>(null);

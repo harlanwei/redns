@@ -1384,7 +1384,7 @@ pub struct DashboardState {
     pub upstreams: Arc<[Arc<UpstreamWrapper>]>,
     pub store: Arc<DashboardStore>,
     pub static_dir: String,
-    /// `"0.1.0 (3b043ff21)"` — package version plus short git commit hash.
+    /// `"0.2.0 (3b043ff21)"` — package version plus short git commit hash.
     pub version: &'static str,
 }
 

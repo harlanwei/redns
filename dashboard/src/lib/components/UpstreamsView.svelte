@@ -5,7 +5,7 @@
   import { formatProtocol, sortUpstreams } from '../utils/dashboard';
   import ErrorAlert from './ErrorAlert.svelte';
 
-  let { onReady = () => {} } = $props<{ onReady?: () => void }>();
+  let { onReady = () => {} } : { onReady?: () => void } = $props();
 
   let upstreams = $state<UpstreamMetrics[]>([]);
   let loading = $state(true);

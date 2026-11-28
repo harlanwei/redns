@@ -7,12 +7,12 @@
    * Tiny dependency-free sparkline. Draws a gradient-filled area + stroke line
    * with a live dot on the most recent sample.
    */
-  let { values, width = 100, height = 30, stroke = 'var(--ui-accent)' } = $props<{
+  let { values, width = 100, height = 30, stroke = 'var(--ui-accent)' } : {
     values: number[];
     width?: number;
     height?: number;
     stroke?: string;
-  }>();
+  } = $props();
 
   const uid = ++uidCounter;
   const PAD = 2;

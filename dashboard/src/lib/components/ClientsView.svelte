@@ -4,7 +4,7 @@
   import type { ClientStatsResponse } from '../types/dashboard';
   import ErrorAlert from './ErrorAlert.svelte';
 
-  let { onReady = () => {} } = $props<{ onReady?: () => void }>();
+  let { onReady = () => {} } : { onReady?: () => void } = $props();
 
   let clientsResponse = $state<ClientStatsResponse | null>(null);
   let loading = $state(true);

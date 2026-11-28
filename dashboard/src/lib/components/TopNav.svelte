@@ -14,10 +14,10 @@
     { id: 'upstreams', label: 'Upstreams' },
   ];
 
-  let { activeTab, onTabChange } = $props<{
+  let { activeTab, onTabChange } : {
     activeTab: TabId;
     onTabChange: (tab: TabId) => void;
-  }>();
+  } = $props();
 
   let mobileMenuOpen = $state(false);
   let buildVersion = $state('');

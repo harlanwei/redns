@@ -6,7 +6,7 @@
   import SlowQueriesCard from './SlowQueriesCard.svelte';
   import QueryDetailModal from './QueryDetailModal.svelte';
 
-  let { onReady = () => {} } = $props<{ onReady?: () => void }>();
+  let { onReady = () => {} } : { onReady?: () => void } = $props();
 
   const emptySummary: LogSummary = {
     total_items: 0,
