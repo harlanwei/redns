@@ -63,21 +63,26 @@
 
     <section>
       <h2 data-i18n="s.usage.t">Usage</h2>
-      <p data-i18n="s.usage.quick">Quick form — space-separated upstream addresses (plain <code>host:port</code> means UDP):</p>
-      <pre><code><span class="tok-punct">-</span> <span class="tok-key">tag</span>: forward
-  <span class="tok-key">type</span>: forward
-  <span class="tok-key">args</span>: <span class="tok-str">"1.1.1.1 8.8.8.8 tls://9.9.9.9:853"</span></code></pre>
-      <p data-i18n="s.usage.yaml">Full form — YAML with per-upstream options:</p>
-      <pre><code><span class="tok-punct">-</span> <span class="tok-key">tag</span>: doh
-  <span class="tok-key">type</span>: forward
-  <span class="tok-key">args</span>:
+      <p data-i18n="s.usage.quick">Recommended form — upstreams are plain address strings; shared options are set once:</p>
+      <pre><code><span class="tok-key">forwarders</span>:
+  <span class="tok-key">doh</span>:
+    <span class="tok-key">concurrent</span>: 3
+    <span class="tok-key">bootstrap</span>: <span class="tok-str">"1.1.1.1"</span>
     <span class="tok-key">upstreams</span>:
-      <span class="tok-punct">-</span> <span class="tok-key">addr</span>: <span class="tok-str">"https://dns.google/dns-query"</span>
+      - <span class="tok-str">"https://dns.google/dns-query"</span>
+      - <span class="tok-str">"quic://1.1.1.1:853"</span>
+      - <span class="tok-str">"8.8.8.8"</span></code></pre>
+      <p data-i18n="s.usage.yaml">Per-upstream options use a map; any field left out inherits the group-level default:</p>
+      <pre><code><span class="tok-key">forwarders</span>:
+  <span class="tok-key">doh</span>:
+    <span class="tok-key">bootstrap</span>: <span class="tok-str">"1.1.1.1"</span>
+    <span class="tok-key">concurrent</span>: 3
+    <span class="tok-key">upstreams</span>:
+      - <span class="tok-key">addr</span>: <span class="tok-str">"https://dns.google/dns-query"</span>
         <span class="tok-key">tag</span>: google
         <span class="tok-key">dial_addr</span>: <span class="tok-str">"8.8.8.8:443"</span>
-        <span class="tok-key">bootstrap</span>: <span class="tok-str">"1.1.1.1"</span>
-      <span class="tok-punct">-</span> <span class="tok-key">addr</span>: <span class="tok-str">"quic://1.1.1.1:853"</span>
-    <span class="tok-key">concurrent</span>: 3</code></pre>
+      - <span class="tok-key">addr</span>: <span class="tok-str">"quic://1.1.1.1:853"</span>
+        <span class="tok-key">bootstrap</span>: <span class="tok-str">"9.9.9.9"</span></code></pre>
     </section>
 
     <section>
@@ -97,7 +102,7 @@
             <tr>
               <td><code>upstreams</code></td>
               <td data-i18n="common.yes">Yes</td>
-              <td data-i18n="type.maplist">list of maps</td>
+              <td>list of strings or maps</td>
               <td>—</td>
               <td data-i18n="p.upstreams.d">The upstream list. Each entry: <code>{addr, tag, dial_addr, bootstrap, pool_max_idle}</code> (see below).</td>
             </tr>
@@ -127,7 +132,7 @@
               <td data-i18n="common.no">No</td>
               <td data-i18n="type.string">string (host:port)</td>
               <td data-i18n="dflt.system-resolver">absent (system resolver)</td>
-              <td data-i18n="p.bootstrap.d">DNS server used to resolve the upstream hostname (for DoH/DoT).</td>
+              <td data-i18n="p.bootstrap.d">DNS server used to resolve the upstream hostname (for DoH/DoT). Set it at the forward level to apply to every upstream that does not override it.</td>
             </tr>
             <tr>
               <td><code>pool_max_idle</code></td>

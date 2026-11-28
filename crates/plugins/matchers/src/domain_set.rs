@@ -64,10 +64,6 @@ impl DomainTrie {
         Self::default()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.root.children.is_empty()
-    }
-
     /// Insert a domain (e.g. "google.com") into the trie.
     /// The domain must already be normalized (lowercased, no outer dots).
     pub(crate) fn insert(&mut self, domain: &str) {
@@ -140,12 +136,49 @@ pub struct DomainSet {
 
 /// YAML args for domain_set plugin.
 #[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct DomainSetArgs {
     #[serde(default, deserialize_with = "string_or_vec")]
     pub exps: Vec<String>,
     #[serde(default, deserialize_with = "string_or_vec")]
     pub files: Vec<String>,
+    /// Built-in expression groups, e.g. `[private-reverse, local-use]`.
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub presets: Vec<String>,
 }
+
+/// Reverse zones for RFC 1918, loopback, link-local, and ULA addresses.
+const PRIVATE_REVERSE_ZONES: &[&str] = &[
+    "10.in-addr.arpa",
+    "16.172.in-addr.arpa",
+    "17.172.in-addr.arpa",
+    "18.172.in-addr.arpa",
+    "19.172.in-addr.arpa",
+    "20.172.in-addr.arpa",
+    "21.172.in-addr.arpa",
+    "22.172.in-addr.arpa",
+    "23.172.in-addr.arpa",
+    "24.172.in-addr.arpa",
+    "25.172.in-addr.arpa",
+    "26.172.in-addr.arpa",
+    "27.172.in-addr.arpa",
+    "28.172.in-addr.arpa",
+    "29.172.in-addr.arpa",
+    "30.172.in-addr.arpa",
+    "31.172.in-addr.arpa",
+    "168.192.in-addr.arpa",
+    "254.169.in-addr.arpa",
+    "127.in-addr.arpa",
+    "c.f.ip6.arpa",
+    "d.f.ip6.arpa",
+    "8.e.f.ip6.arpa",
+    "9.e.f.ip6.arpa",
+    "a.e.f.ip6.arpa",
+    "b.e.f.ip6.arpa",
+];
+
+/// Local-use names that should normally stay on the LAN.
+const LOCAL_USE_DOMAINS: &[&str] = &["home.arpa", "lan", "local"];
 
 fn string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
@@ -200,13 +233,6 @@ impl DomainSet {
             regexes: Vec::new(),
             combined_regex: OnceLock::new(),
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.full.is_empty()
-            && self.domain.is_empty()
-            && self.keywords.is_empty()
-            && self.regexes.is_empty()
     }
 
     /// Normalize a domain: lowercase, strip leading/trailing dots.
@@ -311,6 +337,9 @@ impl DomainSet {
     /// Create from parsed args.
     pub fn from_args(args: &DomainSetArgs) -> PluginResult<Self> {
         let mut ds = Self::new();
+        for preset in &args.presets {
+            ds.add_preset(preset)?;
+        }
         for exp in &args.exps {
             ds.add_expression(exp)?;
         }
@@ -318,6 +347,37 @@ impl DomainSet {
             ds.load_file(file)?;
         }
         Ok(ds)
+    }
+
+    /// Add a built-in expression group.
+    fn add_preset(&mut self, preset: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match preset.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "private-reverse" | "private-ptr" => {
+                for zone in PRIVATE_REVERSE_ZONES {
+                    self.add_expression(zone)?;
+                }
+                Ok(())
+            }
+            "local-use" | "local" => {
+                for domain in LOCAL_USE_DOMAINS {
+                    self.add_expression(domain)?;
+                }
+                Ok(())
+            }
+            "private" => {
+                for zone in PRIVATE_REVERSE_ZONES {
+                    self.add_expression(zone)?;
+                }
+                for domain in LOCAL_USE_DOMAINS {
+                    self.add_expression(domain)?;
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "domain_set: unknown preset '{other}'; expected private-reverse, local-use, or private"
+            )
+            .into()),
+        }
     }
 
     /// Create from a string (YAML args, or space-separated expressions).
@@ -329,18 +389,35 @@ impl DomainSet {
     pub fn from_str_args(s: &str) -> PluginResult<Self> {
         let trimmed = s.trim();
 
-        // Try YAML struct deserialization first. If it parses, file-loading
-        // errors must propagate; do not fall back to treating the YAML text as
-        // a quick-form expression list.
-        if let Ok(args) = serde_saphyr::from_str::<DomainSetArgs>(s) {
-            let ds = Self::from_args(&args)?;
-            // `&path` can be interpreted by YAML as an anchor token and
-            // deserialize into an empty struct; preserve quick-arg file
-            // loading for that case.
-            if !(trimmed.starts_with('&') && ds.is_empty()) {
-                return Ok(ds);
+        // A bare YAML list (e.g. `blocked: [a.com, b.com]`) is a list of
+        // expressions rather than an `exps:` map. Check this before the
+        // map heuristic so a regex expression with a space is not mistaken for
+        // a mapping.
+        if (trimmed.starts_with('-') || trimmed.starts_with('['))
+            && let Ok(exps) = serde_saphyr::from_str::<Vec<String>>(s)
+        {
+            let mut ds = Self::new();
+            for exp in exps {
+                ds.add_expression(&exp)?;
             }
+            return Ok(ds);
         }
+
+        // A map-shaped value must parse as `DomainSetArgs`; do not fall back to
+        // the quick form, which would turn a typo such as `expss:` into a bogus
+        // domain expression.
+        let looks_like_map = trimmed.starts_with('{')
+            || trimmed.contains(": ")
+            || (trimmed.contains('\n') && trimmed.contains(':'));
+        if looks_like_map {
+            let args: DomainSetArgs = serde_saphyr::from_str(s).map_err(
+                |e| -> Box<dyn std::error::Error + Send + Sync> {
+                    format!("domain_set: invalid args: {e}").into()
+                },
+            )?;
+            return Self::from_args(&args);
+        }
+
         // Fall back to newline/space-separated expressions.
         let mut ds = Self::new();
         for part in trimmed.split_whitespace() {
@@ -572,5 +649,29 @@ mod tests {
         assert!(ds.matches_domain("www.example.com."));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bare_yaml_list_loads_expressions() {
+        let ds = DomainSet::from_str_args("- ads.example\n- tracker.example\n").unwrap();
+        assert!(ds.matches_domain("ads.example."));
+        assert!(ds.matches_domain("sub.tracker.example."));
+        assert!(!ds.matches_domain("example.com."));
+    }
+
+    #[test]
+    fn presets_expand() {
+        let ds = DomainSet::from_str_args("presets: [private-reverse, local-use]\n").unwrap();
+        assert!(ds.matches_domain("10.in-addr.arpa."));
+        assert!(ds.matches_domain("16.172.in-addr.arpa."));
+        assert!(ds.matches_domain("c.f.ip6.arpa."));
+        assert!(ds.matches_domain("home.arpa."));
+        assert!(ds.matches_domain("printer.lan."));
+        assert!(!ds.matches_domain("example.com."));
+    }
+
+    #[test]
+    fn unknown_preset_is_an_error() {
+        assert!(DomainSet::from_str_args("presets: [no-such-preset]\n").is_err());
     }
 }

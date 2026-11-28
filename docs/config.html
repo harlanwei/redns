@@ -50,9 +50,11 @@
     <div class="page-head">
       <h1 data-i18n="page.title">Configuration</h1>
       <p class="lead" data-i18n="page.lead">
-        ReDNS is configured with a single YAML file. The top-level schema is small; everything
-        interesting lives in the <code>plugins</code> section. Each key below documents whether
-        it is required, its type, its default, and its meaning.
+        ReDNS is configured with a single YAML file. The common plugin types have dedicated
+        top-level sections (<code>forwarders</code>, <code>domain_sets</code>,
+        <code>caches</code>, <code>fallbacks</code>, <code>sequences</code>); the generic
+        <code>plugins</code> list remains available for uncommon or custom types. Each key
+        below documents whether it is required, its type, its default, and its meaning.
       </p>
     </div>
 
@@ -89,7 +91,42 @@
               <td data-i18n="common.no">No</td>
               <td data-i18n="type.maplist">list of maps</td>
               <td data-i18n="dflt.empty-list">empty list</td>
-              <td data-i18n="opt.plugins.d">Named plugins: <code>{ tag, type, args }</code>. Tags are referenced from rules as <code>$tag</code>.</td>
+              <td data-i18n="opt.plugins.d">Named plugins: <code>{ tag, type, args }</code>. Tags are referenced from rules by bare name. The old <code>$tag</code> form is rejected.</td>
+            </tr>
+            <tr>
+              <td><code>forwarders</code></td>
+              <td data-i18n="common.no">No</td>
+              <td data-i18n="type.stringmap">map</td>
+              <td data-i18n="dflt.empty-list">empty</td>
+              <td>Named forward groups: <code>forwarders: { &lt;tag&gt;: &lt;forward args&gt; }</code>. Equivalent to a <code>forward</code> plugin.</td>
+            </tr>
+            <tr>
+              <td><code>domain_sets</code></td>
+              <td data-i18n="common.no">No</td>
+              <td data-i18n="type.stringmap">map</td>
+              <td data-i18n="dflt.empty-list">empty</td>
+              <td>Named domain sets. A bare list is a list of expressions; a map accepts <code>exps</code>, <code>files</code>, and <code>presets</code>.</td>
+            </tr>
+            <tr>
+              <td><code>caches</code></td>
+              <td data-i18n="common.no">No</td>
+              <td data-i18n="type.stringmap">map</td>
+              <td data-i18n="dflt.empty-list">empty</td>
+              <td>Named caches: <code>caches: { &lt;tag&gt;: &lt;cache args&gt; }</code>.</td>
+            </tr>
+            <tr>
+              <td><code>fallbacks</code></td>
+              <td data-i18n="common.no">No</td>
+              <td data-i18n="type.stringmap">map</td>
+              <td data-i18n="dflt.empty-list">empty</td>
+              <td>Named fallbacks: <code>fallbacks: { &lt;tag&gt;: { primary, secondary, threshold, always_standby } }</code>.</td>
+            </tr>
+            <tr>
+              <td><code>sequences</code></td>
+              <td data-i18n="common.no">No</td>
+              <td data-i18n="type.stringmap">map</td>
+              <td data-i18n="dflt.empty-list">empty</td>
+              <td>Named sequences: <code>sequences: { &lt;tag&gt;: [ &lt;rule&gt;, ... ] }</code>.</td>
             </tr>
             <tr>
               <td><code>servers</code></td>
@@ -194,11 +231,18 @@
               <td data-i18n="opt.srv.protocol.d">Which protocols to serve on the address: <code>udp</code>, <code>tcp</code>, or <code>udp+tcp</code>.</td>
             </tr>
             <tr>
+              <td><code>listen</code></td>
+              <td data-i18n="common.no">No</td>
+              <td data-i18n="type.list">string or list of strings</td>
+              <td>—</td>
+              <td>One or more listen addresses, e.g. <code>["0.0.0.0:53", "[::]:53"]</code>. One listener is created per address with the same options.</td>
+            </tr>
+            <tr>
               <td><code>addr</code></td>
-              <td data-i18n="common.yes">Yes</td>
+              <td data-i18n="common.no">No</td>
               <td data-i18n="type.string">string</td>
               <td>—</td>
-              <td data-i18n="opt.srv.addr.d">Listen address, e.g. <code>"0.0.0.0:53"</code> or <code>"[::]:53"</code>.</td>
+              <td data-i18n="opt.srv.addr.d">Legacy single listen address, e.g. <code>"0.0.0.0:53"</code>. Prefer <code>listen</code>.</td>
             </tr>
             <tr>
               <td><code>entry</code></td>
@@ -314,65 +358,64 @@
     </section>
 
     <section>
-      <h2 data-i18n="s.example.t">Complete example</h2>
+      <h2>Clean configuration example</h2>
+      <p>
+        The typed sections are the recommended format. They remove the
+        <code>tag</code>/<code>type</code>/<code>args</code> wrappers, use
+        <code>when</code>/<code>do</code> rules, and let a listener bind several
+        addresses at once. The legacy <code>plugins</code> list is still
+        accepted and is useful for uncommon or custom plugin types. The same
+        example is checked in at <code>examples/config.yaml</code>.
+      </p>
       <pre><code><span class="tok-key">log</span>:
   <span class="tok-key">level</span>: info
 
+<span class="tok-key">forwarders</span>:
+  <span class="tok-key">google</span>:
+    <span class="tok-key">concurrent</span>: 2
+    <span class="tok-key">upstreams</span>:
+      - <span class="tok-str">"https://dns.google/dns-query"</span>
+      - <span class="tok-str">"tls://8.8.8.8:853"</span>
+      - <span class="tok-str">"8.8.4.4"</span>
+
+  <span class="tok-key">cloudflare</span>:
+    <span class="tok-key">upstreams</span>:
+      - <span class="tok-str">"https://cloudflare-dns.com/dns-query"</span>
+      - <span class="tok-str">"quic://1.1.1.1:853"</span>
+
+<span class="tok-key">domain_sets</span>:
+  <span class="tok-key">blocklist</span>:
+    - <span class="tok-str">example.org</span>
+  <span class="tok-key">private</span>:
+    <span class="tok-key">presets</span>: [<span class="tok-str">private-reverse</span>, <span class="tok-str">local-use</span>]
+
+<span class="tok-key">caches</span>:
+  <span class="tok-key">cache</span>:
+    <span class="tok-key">size</span>: 65536
+    <span class="tok-key">cache_file</span>: /var/lib/redns/cache.bin
+    <span class="tok-key">dump_interval</span>: 300
+
+<span class="tok-key">fallbacks</span>:
+  <span class="tok-key">resolver</span>:
+    <span class="tok-key">primary</span>: upstreams
+    <span class="tok-key">secondary</span>: cloudflare
+    <span class="tok-key">threshold</span>: 800
+
+<span class="tok-key">sequences</span>:
+  <span class="tok-key">upstreams</span>:
+    - <span class="tok-key">do</span>: cache
+      <span class="tok-key">on_response</span>: accept
+    - <span class="tok-key">do</span>: google
+      <span class="tok-key">on_response</span>: accept
+
+  <span class="tok-key">main</span>:
+    - <span class="tok-key">when</span>: { <span class="tok-key">qname</span>: blocklist }
+      <span class="tok-key">do</span>: black_hole(0.0.0.0)
+    - <span class="tok-key">do</span>: resolver
+
 <span class="tok-key">servers</span>:
-  <span class="tok-punct">-</span> <span class="tok-key">protocol</span>: udp+tcp
-    <span class="tok-key">addr</span>: <span class="tok-str">"0.0.0.0:53"</span>
+  - <span class="tok-key">listen</span>: [<span class="tok-str">"0.0.0.0:53"</span>, <span class="tok-str">"[::]:53"</span>]
     <span class="tok-key">entry</span>: main
-
-<span class="tok-key">plugins</span>:
-  <span class="tok-comment"># Upstream group 1: Google (DoH + DoT + plain UDP)</span>
-  <span class="tok-punct">-</span> <span class="tok-key">tag</span>: google
-    <span class="tok-key">type</span>: forward
-    <span class="tok-key">args</span>:
-      <span class="tok-key">upstreams</span>:
-        <span class="tok-punct">-</span> <span class="tok-key">addr</span>: <span class="tok-str">"https://dns.google/dns-query"</span>
-        <span class="tok-punct">-</span> <span class="tok-key">addr</span>: <span class="tok-str">"tls://8.8.8.8:853"</span>
-        <span class="tok-punct">-</span> <span class="tok-key">addr</span>: <span class="tok-str">"8.8.4.4"</span>
-      <span class="tok-key">concurrent</span>: 2
-
-  <span class="tok-comment"># Upstream group 2: Cloudflare (DoH + DoQ)</span>
-  <span class="tok-punct">-</span> <span class="tok-key">tag</span>: cloudflare
-    <span class="tok-key">type</span>: forward
-    <span class="tok-key">args</span>:
-      <span class="tok-key">upstreams</span>:
-        <span class="tok-punct">-</span> <span class="tok-key">addr</span>: <span class="tok-str">"https://cloudflare-dns.com/dns-query"</span>
-        <span class="tok-punct">-</span> <span class="tok-key">addr</span>: <span class="tok-str">"quic://1.1.1.1:853"</span>
-
-  <span class="tok-comment"># Shared cache: 65536 entries, persisted to disk every 5 minutes</span>
-  <span class="tok-punct">-</span> <span class="tok-key">tag</span>: cache
-    <span class="tok-key">type</span>: cache
-    <span class="tok-key">args</span>:
-      <span class="tok-key">size</span>: 65536
-      <span class="tok-key">cache_file</span>: /var/lib/redns/cache.bin
-      <span class="tok-key">dump_interval</span>: 300
-      <span class="tok-comment"># Serve expired answers for up to 30s while refreshing (Optimistic DNS)</span>
-      <span class="tok-key">optimistic_ttl</span>: 30
-
-  <span class="tok-comment"># Fallback: primary Google, switch to Cloudflare after 800 ms</span>
-  <span class="tok-punct">-</span> <span class="tok-key">tag</span>: resolver
-    <span class="tok-key">type</span>: fallback
-    <span class="tok-key">args</span>:
-      <span class="tok-key">primary</span>: google
-      <span class="tok-key">secondary</span>: cloudflare
-      <span class="tok-key">threshold</span>: 800
-
-  <span class="tok-comment"># Main entry sequence</span>
-  <span class="tok-punct">-</span> <span class="tok-key">tag</span>: main
-    <span class="tok-key">type</span>: sequence
-    <span class="tok-key">args</span>:
-      <span class="tok-comment"># Block example.org with a black hole</span>
-      <span class="tok-punct">-</span> <span class="tok-key">matches</span>: <span class="tok-str">qname example.org</span>
-        <span class="tok-key">exec</span>: black_hole 0.0.0.0
-      <span class="tok-comment"># Serve from cache when possible</span>
-      <span class="tok-punct">-</span> <span class="tok-key">exec</span>: <span class="tok-str">"$cache"</span>
-      <span class="tok-punct">-</span> <span class="tok-key">matches</span>: has_resp
-        <span class="tok-key">exec</span>: accept
-      <span class="tok-comment"># Otherwise resolve through the fallback group</span>
-      <span class="tok-punct">-</span> <span class="tok-key">exec</span>: <span class="tok-str">"$resolver"</span>
 
 <span class="tok-key">api</span>:
   <span class="tok-key">http</span>: <span class="tok-str">"127.0.0.1:8080"</span>

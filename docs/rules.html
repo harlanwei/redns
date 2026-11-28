@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title data-i18n="meta.title">Rules — ReDNS documentation</title>
-<meta name="description" content="How sequence rules work in ReDNS: matches, exec, negation, and $tag references." />
+<meta name="description" content="How sequence rules work in ReDNS: when/do, matches/exec, negation, and namespaced plugin references." />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231d4ed8'/%3E%3Ccircle cx='32' cy='32' r='13' fill='none' stroke='white' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='3' fill='white'/%3E%3C/svg%3E" />
 <link rel="stylesheet" href="style.css" />
 </head>
@@ -65,7 +65,7 @@
       <span class="tok-punct">-</span> <span class="tok-key">matches</span>: <span class="tok-str">qname example.org</span>
         <span class="tok-key">exec</span>: black_hole 0.0.0.0
       <span class="tok-punct">-</span> <span class="tok-key">matches</span>: <span class="tok-punct">[</span><span class="tok-str">"qtype 1 28"</span>, <span class="tok-str">"!has_resp"</span><span class="tok-punct">]</span>
-        <span class="tok-key">exec</span>: <span class="tok-str">"$forward"</span></code></pre>
+        <span class="tok-key">exec</span>: forward</code></pre>
 
       <div class="table-wrap">
         <table class="params">
@@ -88,10 +88,31 @@
             </tr>
             <tr>
               <td><code>exec</code></td>
-              <td data-i18n="common.yes">Yes</td>
+              <td data-i18n="common.no">No</td>
               <td data-i18n="type.string">string</td>
               <td>—</td>
-              <td data-i18n="rules.exec.d">The action to run: a built-in type with arguments (<code>black_hole 0.0.0.0</code>) or a reference to a named plugin (<code>$forward</code>).</td>
+              <td data-i18n="rules.exec.d">Legacy action form. A built-in type with arguments (<code>black_hole 0.0.0.0</code>) or a bare executable name (<code>forward</code>). Use <code>do</code> for the cleaner form.</td>
+            </tr>
+            <tr>
+              <td><code>when</code></td>
+              <td data-i18n="common.no">No</td>
+              <td>string, list, or map</td>
+              <td data-i18n="rules.matches.dflt">always fires</td>
+              <td>Structured matchers. Map keys AND together; list values OR together: <code>when: { qname: [cn, prefer], qtype: [A, AAAA] }</code>. Use <code>not:</code> to negate one matcher.</td>
+            </tr>
+            <tr>
+              <td><code>do</code></td>
+              <td data-i18n="common.no">No</td>
+              <td data-i18n="type.string">string</td>
+              <td>—</td>
+              <td>Action in function-call or bare-name form: <code>reject(NXDOMAIN)</code>, <code>forward(1.1.1.1)</code>, <code>accept()</code>, or an executable name such as <code>nova</code>. Names such as <code>NXDOMAIN</code>, <code>SERVFAIL</code>, <code>A</code>, and <code>AAAA</code> are accepted.</td>
+            </tr>
+            <tr>
+              <td><code>on_response</code></td>
+              <td data-i18n="common.no">No</td>
+              <td data-i18n="type.string">string</td>
+              <td>—</td>
+              <td>Defaults to <code>accept</code> for rules with a <code>when</code> clause: stop when the action newly produces a response. Set <code>continue</code> to opt out. This replaces the repeated <code>has_resp</code> + <code>accept</code> pair.</td>
             </tr>
           </tbody>
         </table>
@@ -99,23 +120,61 @@
     </section>
 
     <section>
+      <h2>Clean rule form</h2>
+      <p>
+        <code>when</code>/<code>do</code> is the recommended form. It avoids the
+        space-delimited matcher syntax and lets actions use named rcodes/types.
+      </p>
+      <pre><code><span class="tok-key">sequences</span>:
+  <span class="tok-key">main</span>:
+    - <span class="tok-key">when</span>: { <span class="tok-key">qname</span>: blocklist }
+      <span class="tok-key">do</span>: reject(<span class="tok-str">NXDOMAIN</span>)
+
+    - <span class="tok-key">when</span>:
+        <span class="tok-key">qname</span>: [cn, prefer_cn]
+        <span class="tok-key">qtype</span>: [<span class="tok-str">A</span>, <span class="tok-str">AAAA</span>]
+      <span class="tok-key">do</span>: domestic
+
+    - <span class="tok-key">when</span>: { <span class="tok-key">qname</span>: blocklist }
+      <span class="tok-key">do</span>: domestic
+      <span class="tok-key">on_response</span>: continue
+
+    - <span class="tok-key">do</span>: fallback</code></pre>
+      <p>
+        Multiple keys in one <code>when</code> map are ANDed. A list value is
+        ORed: the example above matches an A or AAAA query whose name is in
+        either domain set. <code>not: { has_resp: true }</code> or the legacy
+        <code>!has_resp</code> string both negate.
+      </p>
+      <p>
+        Bare names are resolved by context. <code>qname</code> only looks in the
+        <code>domain_sets</code> namespace; <code>do</code> only looks in the
+        executable namespaces: <code>forwarders</code>, <code>sequences</code>,
+        <code>caches</code>, and <code>fallbacks</code>. The same name may exist
+        in both namespaces. The old <code>$name</code> form is rejected.
+      </p>
+      <p>
+        A <code>when</code> rule defaults to <code>on_response: accept</code>.
+        Add <code>on_response: continue</code> when a later rule must still see
+        the response.
+      </p>
+    </section>
+
+    <section>
       <h2 data-i18n="s.refs.t">Referencing named plugins</h2>
       <p data-i18n="s.refs.p">
-        Any plugin declared with a <code>tag</code> can be referenced with a <code>$</code>
-        prefix — in <code>matches</code> (for matcher plugins like <code>domain_set</code>) and
-        in <code>exec</code> (for executable plugins like <code>forward</code> or
-        <code>sequence</code>).
+        Use the bare name in the matching namespace. <code>qname</code> resolves
+        <code>domain_set</code> names; <code>do</code>/<code>exec</code> resolves
+        forwarders, sequences, caches, and fallbacks.
       </p>
-      <pre><code><span class="tok-punct">-</span> <span class="tok-key">tag</span>: blocklist
-  <span class="tok-key">type</span>: domain_set
-  <span class="tok-key">args</span>:
+      <pre><code><span class="tok-key">domain_sets</span>:
+  <span class="tok-key">blocklist</span>:
     <span class="tok-key">files</span>: <span class="tok-punct">[</span><span class="tok-str">"/etc/redns/ads.txt"</span><span class="tok-punct">]</span>
 
-<span class="tok-punct">-</span> <span class="tok-key">tag</span>: main
-  <span class="tok-key">type</span>: sequence
-  <span class="tok-key">args</span>:
-    <span class="tok-punct">-</span> <span class="tok-key">matches</span>: <span class="tok-str">"$blocklist"</span>
-      <span class="tok-key">exec</span>: black_hole 0.0.0.0</code></pre>
+<span class="tok-key">sequences</span>:
+  <span class="tok-key">main</span>:
+    - <span class="tok-key">when</span>: { <span class="tok-key">qname</span>: blocklist }
+      <span class="tok-key">do</span>: black_hole(0.0.0.0)</code></pre>
       <p data-i18n="s.refs.order">
         ReDNS builds plugins in dependency order — non-sequence plugins first, sequences last —
         so inter-plugin references always resolve, regardless of the order in the file.

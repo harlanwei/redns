@@ -64,9 +64,10 @@
 
     <section>
       <h2 data-i18n="s.usage.t">Usage</h2>
-      <pre><code><span class="tok-punct">-</span> <span class="tok-key">exec</span>: reject        <span class="tok-comment"># REFUSED (5)</span>
-<span class="tok-punct">-</span> <span class="tok-key">exec</span>: reject 3      <span class="tok-comment"># NXDOMAIN</span>
-<span class="tok-punct">-</span> <span class="tok-key">exec</span>: reject 2      <span class="tok-comment"># SERVFAIL</span></code></pre>
+      <pre><code><span class="tok-punct">-</span> <span class="tok-key">do</span>: reject(<span class="tok-str">REFUSED</span>)
+<span class="tok-punct">-</span> <span class="tok-key">do</span>: reject(<span class="tok-str">NXDOMAIN</span>)
+<span class="tok-punct">-</span> <span class="tok-key">do</span>: reject(<span class="tok-str">SERVFAIL</span>)
+<span class="tok-punct">-</span> <span class="tok-key">exec</span>: reject 3      <span class="tok-comment"># numeric form still works</span></code></pre>
     </section>
 
     <section>
@@ -86,9 +87,9 @@
             <tr>
               <td><code>rcode</code></td>
               <td data-i18n="common.no">No</td>
-              <td data-i18n="type.int">integer</td>
+              <td>string (name or integer)</td>
               <td><code>5</code> (REFUSED)</td>
-              <td data-i18n="p.rcode.d">The response code for the answer. Common values: <code>0</code> NOERROR, <code>1</code> FORMERR, <code>2</code> SERVFAIL, <code>3</code> NXDOMAIN, <code>4</code> NOTIMP, <code>5</code> REFUSED.</td>
+              <td data-i18n="p.rcode.d">The response code for the answer. Names are preferred: <code>NOERROR</code>, <code>FORMERR</code>, <code>SERVFAIL</code>, <code>NXDOMAIN</code>, <code>NOTIMP</code>, <code>REFUSED</code>. Numeric codes (<code>0</code>–<code>5</code>, …) are still accepted.</td>
             </tr>
           </tbody>
         </table>

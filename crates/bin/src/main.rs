@@ -14,7 +14,7 @@ mod http;
 use clap::{Parser, Subcommand};
 use hickory_proto::op::Message;
 use redns_core::chain_builder::ChainBuilder;
-use redns_core::config::parse_rule_args;
+use redns_core::config::{NameResolver, parse_rule_args};
 use redns_core::redns::{Redns, find_and_load_config, load_config_file};
 use redns_core::server::{DnsHandler, EntryHandler, QueryMeta};
 use redns_core::upstream::UpstreamWrapper;
@@ -23,6 +23,7 @@ use redns_executables::forward::{
     REDNS_FORWARD_PARENT_PID_ENV, REDNS_FORWARD_SOCKET_ENV, REDNS_FORWARD_SUFFIX_ENV,
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -149,8 +150,9 @@ fn bind_tcp_listener(addr: &str) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-fn parse_cache_args(args: &str) -> CacheBuildConfig {
+fn parse_cache_args(args: &str) -> Result<CacheBuildConfig, redns_core::PluginError> {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct CacheArgs {
         #[serde(default)]
         size: Option<usize>,
@@ -172,23 +174,21 @@ fn parse_cache_args(args: &str) -> CacheBuildConfig {
 
     let args = args.trim();
     if args.is_empty() {
-        return default;
+        return Ok(default);
     }
 
     if let Ok(size) = args.parse::<usize>() {
-        return CacheBuildConfig { size, ..default };
+        return Ok(CacheBuildConfig { size, ..default });
     }
 
-    if let Ok(cfg) = redns_core::config::deserialize_yaml_str::<CacheArgs>(args) {
-        return CacheBuildConfig {
-            size: cfg.size.unwrap_or(default.size),
-            cache_file: cfg.cache_file,
-            dump_interval_secs: cfg.dump_interval.unwrap_or(default.dump_interval_secs),
-            optimistic_ttl_secs: cfg.optimistic_ttl.unwrap_or(default.optimistic_ttl_secs),
-        };
-    }
-
-    default
+    let cfg: CacheArgs = redns_core::config::deserialize_yaml_str(args)
+        .map_err(|e| format!("cache: invalid args: {e}"))?;
+    Ok(CacheBuildConfig {
+        size: cfg.size.unwrap_or(default.size),
+        cache_file: cfg.cache_file,
+        dump_interval_secs: cfg.dump_interval.unwrap_or(default.dump_interval_secs),
+        optimistic_ttl_secs: cfg.optimistic_ttl.unwrap_or(default.optimistic_ttl_secs),
+    })
 }
 
 /// Parses a `udp_server`/`tcp_server` plugin entry into a [`ServerConfig`].
@@ -199,8 +199,9 @@ fn parse_server_plugin_args(
     plugin_type: &str,
     args: &str,
     cli_udp_backend: Option<String>,
-) -> redns_core::config::ServerConfig {
+) -> Result<redns_core::config::ServerConfig, redns_core::PluginError> {
     #[derive(serde::Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
     struct ServerPluginArgs {
         #[serde(default)]
         entry: String,
@@ -217,20 +218,22 @@ fn parse_server_plugin_args(
         "127.0.0.1:53".into()
     }
 
-    let args: ServerPluginArgs = serde_saphyr::from_str(args).unwrap_or_default();
+    let args: ServerPluginArgs =
+        serde_saphyr::from_str(args).map_err(|e| format!("{plugin_type}: invalid args: {e}"))?;
     let protocol = if plugin_type == "udp_server" {
         "udp"
     } else {
         "tcp"
     };
-    redns_core::config::ServerConfig {
+    Ok(redns_core::config::ServerConfig {
         protocol: protocol.into(),
         addr: args.listen,
+        listen: Vec::new(),
         entry: args.entry,
         udp_backend: args.udp_backend.or(cli_udp_backend),
         udp_workers: args.udp_workers,
         udp_max_inflight: args.udp_max_inflight,
-    }
+    })
 }
 
 /// URL of the default ASN database used when the config references the `asn`
@@ -267,8 +270,19 @@ fn asn_db_cache_path(xdg_cache_home: Option<&str>, home: Option<&str>) -> PathBu
 
 /// Returns `true` when the config references the `asn` matcher anywhere:
 /// as a named plugin (`type: asn`) or inside a sequence rule
-/// (`matches: asn ...` / `matches: !asn ...`).
+/// (`matches: asn ...` / `when: { asn: ... }`).
 fn config_uses_asn(cfg: &redns_core::config::Config) -> bool {
+    let rules_use_asn = |rule_args: &[redns_core::config::RuleArgs]| {
+        rule_args
+            .iter()
+            .filter_map(|ra| redns_core::config::parse_rule_args(ra).ok())
+            .any(|rc| rc.matches.iter().any(|m| m.match_type == "asn"))
+    };
+
+    if cfg.sequences.values().any(|rules| rules_use_asn(rules)) {
+        return true;
+    }
+
     cfg.plugins.iter().any(|plugin| {
         if plugin.plugin_type == "asn" {
             return true;
@@ -276,13 +290,125 @@ fn config_uses_asn(cfg: &redns_core::config::Config) -> bool {
         if plugin.plugin_type != "sequence" {
             return false;
         }
-        let rule_args: Vec<redns_core::RuleArgs> =
+        let rule_args: Vec<redns_core::config::RuleArgs> =
             redns_core::config::deserialize_yaml_str(&plugin.args).unwrap_or_default();
-        rule_args
-            .iter()
-            .map(redns_core::config::parse_rule_args)
-            .any(|rc| rc.matches.iter().any(|m| m.match_type == "asn"))
+        rules_use_asn(&rule_args)
     })
+}
+
+/// Rejects duplicate names inside a namespace. The same name may exist in both
+/// the domain-set namespace and the executable namespace; `qname` and `do`
+/// resolve it according to their context.
+fn validate_namespaces(cfg: &redns_core::config::Config) -> Result<(), redns_core::PluginError> {
+    let mut domain_names: HashSet<String> = HashSet::new();
+    let mut exec_names: HashSet<String> = HashSet::new();
+
+    for plugin in &cfg.plugins {
+        if plugin.tag.is_empty() {
+            continue;
+        }
+        let names = if plugin.plugin_type == "domain_set" {
+            Some(&mut domain_names)
+        } else if is_matcher_plugin_type(&plugin.plugin_type) {
+            None
+        } else {
+            Some(&mut exec_names)
+        };
+        if let Some(names) = names
+            && !names.insert(plugin.tag.clone())
+        {
+            return Err(format!("duplicate plugin name '{}'", plugin.tag).into());
+        }
+    }
+
+    for tag in cfg.domain_sets.keys() {
+        if !domain_names.insert(tag.clone()) {
+            return Err(format!("duplicate domain-set name '{tag}'").into());
+        }
+    }
+
+    for tag in cfg
+        .forwarders
+        .keys()
+        .chain(cfg.caches.keys())
+        .chain(cfg.fallbacks.keys())
+        .chain(cfg.sequences.keys())
+    {
+        if !exec_names.insert(tag.clone()) {
+            return Err(format!("duplicate executable name '{tag}'").into());
+        }
+    }
+
+    Ok(())
+}
+
+/// Builds the type-aware reference resolver for bare names.
+fn build_name_resolver(cfg: &redns_core::config::Config) -> NameResolver {
+    let mut resolver = NameResolver::default();
+
+    for tag in cfg.domain_sets.keys() {
+        resolver.add_domain_set(tag.clone());
+    }
+    for tag in cfg
+        .forwarders
+        .keys()
+        .chain(cfg.caches.keys())
+        .chain(cfg.fallbacks.keys())
+        .chain(cfg.sequences.keys())
+    {
+        resolver.add_exec(tag.clone());
+    }
+
+    for plugin in &cfg.plugins {
+        if plugin.tag.is_empty() {
+            continue;
+        }
+        if plugin.plugin_type == "domain_set" {
+            resolver.add_domain_set(plugin.tag.clone());
+        } else if !is_matcher_plugin_type(&plugin.plugin_type) {
+            resolver.add_exec(plugin.tag.clone());
+        }
+    }
+
+    resolver
+}
+
+/// Legacy `plugins:` names of these types are matchers, not executables.
+fn is_matcher_plugin_type(plugin_type: &str) -> bool {
+    matches!(
+        plugin_type,
+        "domain_set"
+            | "ip_set"
+            | "asn"
+            | "qname"
+            | "qtype"
+            | "qclass"
+            | "client_ip"
+            | "resp_ip"
+            | "cname"
+            | "rcode"
+            | "random"
+            | "env"
+            | "ptr_ip"
+            | "string_exp"
+            | "has_resp"
+            | "has_wanted_ans"
+    )
+}
+
+/// Parses and resolves a sequence's rule list.
+fn build_rule_configs(
+    rules: &[redns_core::config::RuleArgs],
+    resolver: &NameResolver,
+) -> Result<Vec<redns_core::config::RuleConfig>, redns_core::PluginError> {
+    rules
+        .iter()
+        .map(|ra| {
+            let mut rc = parse_rule_args(ra)?;
+            resolver.resolve_rule(&mut rc)?;
+            Ok(rc)
+        })
+        .collect()
 }
 
 /// Loads the ASN database backing the `asn` matcher.
@@ -327,13 +453,14 @@ async fn download_default_asn_db(path: &std::path::Path) -> Result<(), redns_cor
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(120))
         .build()?;
-    let resp = client
-        .get(DEFAULT_ASN_DB_URL)
-        .send()
-        .await
-        .map_err(|e| -> redns_core::PluginError {
-            format!("failed to download default ASN database: {e}").into()
-        })?;
+    let resp =
+        client
+            .get(DEFAULT_ASN_DB_URL)
+            .send()
+            .await
+            .map_err(|e| -> redns_core::PluginError {
+                format!("failed to download default ASN database: {e}").into()
+            })?;
     if !resp.status().is_success() {
         return Err(format!(
             "failed to download default ASN database: HTTP {}",
@@ -341,12 +468,9 @@ async fn download_default_asn_db(path: &std::path::Path) -> Result<(), redns_cor
         )
         .into());
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| -> redns_core::PluginError {
-            format!("failed to read default ASN database download: {e}").into()
-        })?;
+    let bytes = resp.bytes().await.map_err(|e| -> redns_core::PluginError {
+        format!("failed to read default ASN database download: {e}").into()
+    })?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| -> redns_core::PluginError {
             format!(
@@ -429,7 +553,7 @@ fn register_builtins(builder: &mut ChainBuilder, asn_db: Option<Arc<redns_matche
     builder.register_rec_exec(
         "cache",
         Box::new(|args: &str| {
-            let cfg = parse_cache_args(args);
+            let cfg = parse_cache_args(args)?;
             let persist =
                 cfg.cache_file
                     .map(|file_path| redns_executables::cache::CachePersistConfig {
@@ -586,7 +710,10 @@ async fn run_server(
     let subprocess_mode = subprocess_socket.is_some();
 
     if subprocess_mode {
-        set_process_name(&format!("redns{}", subprocess_suffix.as_deref().unwrap_or("")));
+        set_process_name(&format!(
+            "redns{}",
+            subprocess_suffix.as_deref().unwrap_or("")
+        ));
     }
 
     if let Some(ref dir) = working_dir {
@@ -653,11 +780,7 @@ async fn run_server(
                 use redns_core::plugin::Executable;
                 use redns_executables::Forward;
                 use redns_executables::forward::ForwardConfig;
-                let cfg = if let Ok(yaml_cfg) = ForwardConfig::from_yaml_str(args) {
-                    yaml_cfg
-                } else {
-                    ForwardConfig::from_str_args(args)
-                };
+                let cfg = ForwardConfig::from_args(args)?;
                 let fwd = Forward::new(cfg, "forward")?;
                 {
                     let mut guard = collector.lock();
@@ -668,12 +791,74 @@ async fn run_server(
         );
     }
 
+    // ── Merge typed sections into the plugin list ──────────────
+    // The common plugin types have dedicated top-level sections; they all
+    // compile to the same tag namespace and build path as `plugins:`.
+    validate_namespaces(&cfg)?;
+
+    let mut plugins: Vec<redns_core::PluginConfig> = cfg.plugins.clone();
+    for (tag, args) in &cfg.forwarders {
+        plugins.push(redns_core::PluginConfig {
+            tag: tag.clone(),
+            plugin_type: "forward".to_string(),
+            args: args.0.clone(),
+        });
+    }
+    for (tag, args) in &cfg.domain_sets {
+        plugins.push(redns_core::PluginConfig {
+            tag: tag.clone(),
+            plugin_type: "domain_set".to_string(),
+            args: args.0.clone(),
+        });
+    }
+    for (tag, args) in &cfg.caches {
+        plugins.push(redns_core::PluginConfig {
+            tag: tag.clone(),
+            plugin_type: "cache".to_string(),
+            args: args.0.clone(),
+        });
+    }
+    for (tag, args) in &cfg.fallbacks {
+        plugins.push(redns_core::PluginConfig {
+            tag: tag.clone(),
+            plugin_type: "fallback".to_string(),
+            args: args.0.clone(),
+        });
+    }
+
+    let mut sequence_defs: Vec<(String, Vec<redns_core::config::RuleArgs>)> = Vec::new();
+    for (tag, rules) in &cfg.sequences {
+        sequence_defs.push((tag.clone(), rules.clone()));
+    }
+    for plugin in &cfg.plugins {
+        if plugin.plugin_type != "sequence" {
+            continue;
+        }
+        let rule_args: Vec<redns_core::config::RuleArgs> =
+            redns_core::config::deserialize_yaml_str(&plugin.args).map_err(
+                |e| -> redns_core::PluginError {
+                    format!(
+                        "sequence '{}': invalid rule list: {e}",
+                        if plugin.tag.is_empty() {
+                            "(anonymous)"
+                        } else {
+                            &plugin.tag
+                        }
+                    )
+                    .into()
+                },
+            )?;
+        sequence_defs.push((plugin.tag.clone(), rule_args));
+    }
+
+    let resolver = build_name_resolver(&cfg);
+
     // ── Phase 1: Build non-sequence plugins and register by tag ──
     // Two passes: first register all normal plugins, then resolve
     // inter-plugin references like `fallback`.
     let mut deferred_fallbacks = Vec::new();
 
-    for plugin in &cfg.plugins {
+    for plugin in &plugins {
         if matches!(
             plugin.plugin_type.as_str(),
             "sequence" | "udp_server" | "tcp_server"
@@ -707,25 +892,16 @@ async fn run_server(
     // like $fallback. Track failures for retry after fallback is built.
     let mut failed_sequences: Vec<usize> = Vec::new();
 
-    for (idx, plugin) in cfg.plugins.iter().enumerate() {
-        if plugin.plugin_type != "sequence" {
-            continue;
-        }
-
-        let rule_args: Vec<redns_core::RuleArgs> =
-            redns_core::config::deserialize_yaml_str(&plugin.args).unwrap_or_default();
-        let rule_configs: Vec<_> = rule_args.iter().map(parse_rule_args).collect();
+    for (idx, (tag, rule_args)) in sequence_defs.iter().enumerate() {
+        let rule_configs = build_rule_configs(rule_args, &resolver)
+            .map_err(|e| -> redns_core::PluginError { format!("sequence '{tag}': {e}").into() })?;
         match builder.build_chain(&rule_configs) {
             Ok(chain) => {
-                let tag = if plugin.tag.is_empty() {
-                    "(anonymous)"
-                } else {
-                    &plugin.tag
-                };
-                info!(tag = %tag, rules = chain.len(), "sequence built");
+                let display_tag = if tag.is_empty() { "(anonymous)" } else { tag };
+                info!(tag = %display_tag, rules = chain.len(), "sequence built");
 
-                if !plugin.tag.is_empty() {
-                    builder.add_named_exec(&plugin.tag, Arc::new(Sequence::new(chain)));
+                if !tag.is_empty() {
+                    builder.add_named_exec(tag, Arc::new(Sequence::new(chain)));
                 }
             }
             Err(_) => {
@@ -778,29 +954,20 @@ async fn run_server(
 
     // ── Phase 2.5: Retry failed sequences (now $fallback etc. exist) ──
     for idx in &failed_sequences {
-        let plugin = &cfg.plugins[*idx];
-        let rule_args: Vec<redns_core::RuleArgs> =
-            redns_core::config::deserialize_yaml_str(&plugin.args).unwrap_or_default();
-        let rule_configs: Vec<_> = rule_args.iter().map(parse_rule_args).collect();
+        let (tag, rule_args) = &sequence_defs[*idx];
+        let rule_configs = build_rule_configs(rule_args, &resolver)
+            .map_err(|e| -> redns_core::PluginError { format!("sequence '{tag}': {e}").into() })?;
         match builder.build_chain(&rule_configs) {
             Ok(chain) => {
-                let tag = if plugin.tag.is_empty() {
-                    "(anonymous)"
-                } else {
-                    &plugin.tag
-                };
-                info!(tag = %tag, rules = chain.len(), "sequence built (retry)");
+                let display_tag = if tag.is_empty() { "(anonymous)" } else { tag };
+                info!(tag = %display_tag, rules = chain.len(), "sequence built (retry)");
 
-                if !plugin.tag.is_empty() {
-                    builder.add_named_exec(&plugin.tag, Arc::new(Sequence::new(chain)));
+                if !tag.is_empty() {
+                    builder.add_named_exec(tag, Arc::new(Sequence::new(chain)));
                 }
             }
             Err(e) => {
-                return Err(format!(
-                    "failed to build sequence '{}' ({}): {e}",
-                    plugin.tag, plugin.plugin_type
-                )
-                .into());
+                return Err(format!("failed to build sequence '{tag}': {e}").into());
             }
         }
     }
@@ -818,11 +985,31 @@ async fn run_server(
                     &plugin.plugin_type,
                     &plugin.args,
                     cli_udp_backend.clone(),
-                ));
+                )?);
             }
             _ => {}
         }
     }
+
+    // Expand `listen:` lists into one listener config per address. The rest of
+    // the server startup path still works with a single address.
+    let mut expanded_servers = Vec::new();
+    for srv in servers {
+        let addresses = srv.addresses();
+        if addresses.is_empty() {
+            return Err(format!(
+                "server entry '{}' has neither 'addr' nor 'listen'",
+                srv.entry
+            )
+            .into());
+        }
+        for addr in addresses {
+            let mut expanded = srv.clone();
+            expanded.addr = addr;
+            expanded_servers.push(expanded);
+        }
+    }
+    let servers = expanded_servers;
 
     let cancel = tokio_util::sync::CancellationToken::new();
 
@@ -837,10 +1024,13 @@ async fn run_server(
                 error!("forward subprocess: no server entry sequence configured");
                 "forward subprocess: no server entry sequence configured".into()
             })?;
-        let entry_exec = builder.get_named_exec(&entry).ok_or_else(|| -> redns_core::PluginError {
-            error!(entry = %entry, "forward subprocess: entry sequence not found");
-            format!("forward subprocess: entry sequence '{}' not found", entry).into()
-        })?;
+        let entry_exec =
+            builder
+                .get_named_exec(&entry)
+                .ok_or_else(|| -> redns_core::PluginError {
+                    error!(entry = %entry, "forward subprocess: entry sequence not found");
+                    format!("forward subprocess: entry sequence '{}' not found", entry).into()
+                })?;
         let handler: Arc<dyn DnsHandler> = Arc::new(
             EntryHandler::with_best_effort(entry_exec, cfg.best_effort)
                 .with_edns_udp_size(cfg.edns_udp_size),
@@ -853,7 +1043,10 @@ async fn run_server(
                 loop {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     if !process_alive(ppid) {
-                        info!(parent_pid = ppid, "forward subprocess: parent exited, shutting down");
+                        info!(
+                            parent_pid = ppid,
+                            "forward subprocess: parent exited, shutting down"
+                        );
                         c.cancel();
                         return;
                     }
@@ -861,9 +1054,11 @@ async fn run_server(
             });
         }
 
-        let socket_path = subprocess_socket.clone().ok_or_else(|| -> redns_core::PluginError {
-            "forward subprocess: socket path missing".into()
-        })?;
+        let socket_path = subprocess_socket
+            .clone()
+            .ok_or_else(|| -> redns_core::PluginError {
+                "forward subprocess: socket path missing".into()
+            })?;
         let c = cancel.clone();
         tokio::spawn(async move {
             if let Err(e) = serve_forward_subprocess(&socket_path, handler, c.clone()).await {
@@ -1177,9 +1372,8 @@ fn set_process_name(name: &str) {
         let Ok(cname) = std::ffi::CString::new(name) else {
             return;
         };
-        let ret = unsafe {
-            libc::prctl(libc::PR_SET_NAME, cname.as_ptr() as libc::c_ulong, 0, 0, 0)
-        };
+        let ret =
+            unsafe { libc::prctl(libc::PR_SET_NAME, cname.as_ptr() as libc::c_ulong, 0, 0, 0) };
         if ret != 0 {
             warn!(
                 name = %name,
@@ -1423,14 +1617,14 @@ async fn handle_api_request(
 mod tests {
     use super::{
         CacheBuildConfig, asn_db_cache_path, bind_tcp_listener, bind_udp_socket, config_uses_asn,
-        parse_cache_args, parse_server_plugin_args,
+        parse_cache_args, parse_server_plugin_args, validate_namespaces,
     };
     use std::path::PathBuf;
 
     #[test]
     fn cache_size_parses_plain_integer_arg() {
         assert_eq!(
-            parse_cache_args("16384"),
+            parse_cache_args("16384").unwrap(),
             CacheBuildConfig {
                 size: 16384,
                 cache_file: None,
@@ -1443,7 +1637,7 @@ mod tests {
     #[test]
     fn cache_size_parses_yaml_mapping_arg() {
         assert_eq!(
-            parse_cache_args("size: 16384"),
+            parse_cache_args("size: 16384").unwrap(),
             CacheBuildConfig {
                 size: 16384,
                 cache_file: None,
@@ -1456,7 +1650,7 @@ mod tests {
     #[test]
     fn cache_parses_optimistic_ttl() {
         assert_eq!(
-            parse_cache_args("size: 16384\noptimistic_ttl: 86400\n"),
+            parse_cache_args("size: 16384\noptimistic_ttl: 86400\n").unwrap(),
             CacheBuildConfig {
                 size: 16384,
                 cache_file: None,
@@ -1467,16 +1661,9 @@ mod tests {
     }
 
     #[test]
-    fn cache_size_defaults_when_arg_is_invalid() {
-        assert_eq!(
-            parse_cache_args("size: nope"),
-            CacheBuildConfig {
-                size: 0,
-                cache_file: None,
-                dump_interval_secs: 300,
-                optimistic_ttl_secs: 30,
-            }
-        );
+    fn cache_rejects_invalid_args() {
+        assert!(parse_cache_args("size: nope").is_err());
+        assert!(parse_cache_args("szie: 16384").is_err());
     }
 
     #[test]
@@ -1485,7 +1672,8 @@ mod tests {
             "udp_server",
             "entry: default\nlisten: \"0.0.0.0:53\"\nudp_backend: io-uring\n",
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(srv.protocol, "udp");
         assert_eq!(srv.addr, "0.0.0.0:53");
         assert_eq!(srv.entry, "default");
@@ -1498,7 +1686,8 @@ mod tests {
             "udp_server",
             "listen: \"0.0.0.0:53\"\nudp_backend: epoll\n",
             Some("io-uring".to_string()),
-        );
+        )
+        .unwrap();
         assert_eq!(srv.udp_backend.as_deref(), Some("epoll"));
     }
 
@@ -1508,13 +1697,14 @@ mod tests {
             "udp_server",
             "listen: \"0.0.0.0:53\"\n",
             Some("io-uring".to_string()),
-        );
+        )
+        .unwrap();
         assert_eq!(srv.udp_backend.as_deref(), Some("io-uring"));
     }
 
     #[test]
     fn tcp_server_plugin_args_default_to_localhost_tcp() {
-        let srv = parse_server_plugin_args("tcp_server", "", None);
+        let srv = parse_server_plugin_args("tcp_server", "", None).unwrap();
         assert_eq!(srv.protocol, "tcp");
         assert_eq!(srv.addr, "127.0.0.1:53");
         assert_eq!(srv.udp_backend, None);
@@ -1562,7 +1752,46 @@ mod tests {
             asn_db_cache_path(Some("   "), None),
             PathBuf::from("origin-asn.mmdb")
         );
-        assert_eq!(asn_db_cache_path(None, None), PathBuf::from("origin-asn.mmdb"));
+        assert_eq!(
+            asn_db_cache_path(None, None),
+            PathBuf::from("origin-asn.mmdb")
+        );
+    }
+
+    #[test]
+    fn same_name_in_exec_and_domain_namespaces_is_allowed() {
+        let cfg: redns_core::Config = serde_saphyr::from_str(
+            "forwarders:\n  same:\n    upstreams: [1.1.1.1]\ndomain_sets:\n  same:\n    - example.com\n",
+        )
+        .unwrap();
+        assert!(validate_namespaces(&cfg).is_ok());
+    }
+
+    #[test]
+    fn duplicate_executable_names_are_rejected() {
+        let cfg: redns_core::Config = serde_saphyr::from_str(
+            "forwarders:\n  same:\n    upstreams: [1.1.1.1]\nsequences:\n  same:\n    - do: accept\n",
+        )
+        .unwrap();
+        assert!(validate_namespaces(&cfg).is_err());
+    }
+
+    #[test]
+    fn duplicate_domain_set_names_are_rejected() {
+        let cfg: redns_core::Config = serde_saphyr::from_str(
+            "domain_sets:\n  same:\n    - example.com\nplugins:\n  - tag: same\n    type: domain_set\n    args:\n      exps: [other.example]\n",
+        )
+        .unwrap();
+        assert!(validate_namespaces(&cfg).is_err());
+    }
+
+    #[test]
+    fn unique_tags_across_sections_are_accepted() {
+        let cfg: redns_core::Config = serde_saphyr::from_str(
+            "forwarders:\n  fwd:\n    upstreams: [1.1.1.1]\ndomain_sets:\n  domains:\n    - example.com\n",
+        )
+        .unwrap();
+        assert!(validate_namespaces(&cfg).is_ok());
     }
 
     #[test]
@@ -1585,10 +1814,9 @@ mod tests {
 
     #[test]
     fn config_uses_asn_detects_named_plugin() {
-        let cfg: redns_core::Config = serde_saphyr::from_str(
-            "plugins:\n  - tag: my_asn\n    type: asn\n    args: '13335'\n",
-        )
-        .unwrap();
+        let cfg: redns_core::Config =
+            serde_saphyr::from_str("plugins:\n  - tag: my_asn\n    type: asn\n    args: '13335'\n")
+                .unwrap();
         assert!(config_uses_asn(&cfg));
     }
 

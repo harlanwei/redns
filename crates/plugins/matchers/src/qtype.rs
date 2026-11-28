@@ -36,11 +36,12 @@ impl QTypeMatcher {
         Self { allowed }
     }
 
-    /// Parses a space-separated string of integer type codes.
+    /// Parses space-separated record type names or numeric codes (`A`, `AAAA`,
+    /// `MX`, `28`, ...).
     pub fn from_str_args(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let types = s
             .split_whitespace()
-            .map(|t| t.parse::<u16>())
+            .map(redns_core::config::parse_record_type)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self::new(types))
     }
@@ -92,5 +93,14 @@ mod tests {
         let m = QTypeMatcher::from_str_args("1 28").unwrap();
         assert!(m.match_ctx(&make_query(RecordType::A)).unwrap());
         assert!(m.match_ctx(&make_query(RecordType::AAAA)).unwrap());
+    }
+
+    #[test]
+    fn from_named_args() {
+        let m = QTypeMatcher::from_str_args("A AAAA MX").unwrap();
+        assert!(m.match_ctx(&make_query(RecordType::A)).unwrap());
+        assert!(m.match_ctx(&make_query(RecordType::AAAA)).unwrap());
+        assert!(m.match_ctx(&make_query(RecordType::MX)).unwrap());
+        assert!(!m.match_ctx(&make_query(RecordType::TXT)).unwrap());
     }
 }

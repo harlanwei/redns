@@ -73,20 +73,17 @@
       <p data-i18n="s.config.p">
         Create <code>config.yaml</code> in the directory where you will run ReDNS:
       </p>
-      <pre><code><span class="tok-key">servers</span>:
-  <span class="tok-punct">-</span> <span class="tok-key">protocol</span>: udp+tcp
-    <span class="tok-key">addr</span>: <span class="tok-str">"0.0.0.0:53"</span>
-    <span class="tok-key">entry</span>: main
+      <pre><code><span class="tok-key">forwarders</span>:
+  <span class="tok-key">upstream</span>:
+    <span class="tok-key">upstreams</span>: [<span class="tok-str">"1.1.1.1"</span>, <span class="tok-str">"8.8.8.8"</span>]
 
-<span class="tok-key">plugins</span>:
-  <span class="tok-punct">-</span> <span class="tok-key">tag</span>: forward
-    <span class="tok-key">type</span>: forward
-    <span class="tok-key">args</span>: <span class="tok-str">"1.1.1.1 8.8.8.8"</span>
+<span class="tok-key">sequences</span>:
+  <span class="tok-key">main</span>:
+    - <span class="tok-key">do</span>: upstream
 
-  <span class="tok-punct">-</span> <span class="tok-key">tag</span>: main
-    <span class="tok-key">type</span>: sequence
-    <span class="tok-key">args</span>:
-      <span class="tok-punct">-</span> <span class="tok-key">exec</span>: <span class="tok-str">"$forward"</span></code></pre>
+<span class="tok-key">servers</span>:
+  - <span class="tok-key">listen</span>: [<span class="tok-str">"0.0.0.0:53"</span>, <span class="tok-str">"[::]:53"</span>]
+    <span class="tok-key">entry</span>: main</code></pre>
     </section>
 
     <section>

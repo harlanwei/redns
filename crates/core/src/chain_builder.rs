@@ -6,7 +6,7 @@
 //!
 //! Resolves plugin type strings to concrete `Matcher`, `Executable`, and
 //! `RecursiveExecutable` instances. Uses factory closures registered per type.
-//! Supports `$tag` references to pre-built named plugins.
+//! Supports internal `$tag` markers for pre-built named plugins.
 
 use crate::config::{MatchConfig, RuleConfig};
 use crate::plugin::{Executable, Matcher, PluginResult, RecursiveExecutable, ReverseMatcher};
@@ -30,7 +30,8 @@ pub enum ExecKind {
     Recursive(RecExecFactory),
 }
 
-/// A named plugin that was pre-built and can be referenced by `$tag`.
+/// A named plugin that was pre-built and can be referenced by an internal
+/// `$tag` marker.
 enum NamedPlugin {
     Exec(Arc<dyn Executable>),
     RecExec(Arc<dyn RecursiveExecutable>),
@@ -74,7 +75,7 @@ impl ChainBuilder {
             .insert(type_name.to_string(), ExecKind::Recursive(factory));
     }
 
-    /// Adds a pre-built named executable (referenced by tag `$name`).
+    /// Adds a pre-built named executable (referenced by internal `$name`).
     pub fn add_named_exec(&mut self, tag: &str, exec: Arc<dyn Executable>) {
         self.named_plugins
             .insert(tag.to_string(), NamedPlugin::Exec(exec));
@@ -116,7 +117,7 @@ impl ChainBuilder {
                 },
             )?;
 
-            // Handle `$tag` references in matcher args.
+            // Handle internal `$tag` markers in matcher args.
             // Split args on whitespace, resolve `$tag` tokens to named matchers,
             // and pass the remaining tokens to the factory. If both exist,
             // combine with OR logic.
@@ -165,40 +166,50 @@ impl ChainBuilder {
 
     /// Resolves a single rule config into a `NodeExecutor`.
     fn resolve_executor(&self, rc: &RuleConfig) -> PluginResult<NodeExecutor> {
-        if !rc.tag.is_empty() {
+        let executor = if !rc.tag.is_empty() {
             // Tag reference — the user wrote `$some_plugin`.
             let named = self.named_plugins.get(&rc.tag).ok_or_else(
                 || -> Box<dyn std::error::Error + Send + Sync> {
                     format!("unknown plugin tag: ${}", rc.tag).into()
                 },
             )?;
-            return match named {
-                NamedPlugin::Exec(e) => Ok(NodeExecutor::Simple(Box::new(ArcExec(e.clone())))),
-                NamedPlugin::RecExec(r) => {
-                    Ok(NodeExecutor::Recursive(Box::new(ArcRecExec(r.clone()))))
+            match named {
+                NamedPlugin::Exec(e) => NodeExecutor::Simple(Box::new(ArcExec(e.clone()))),
+                NamedPlugin::RecExec(r) => NodeExecutor::Recursive(Box::new(ArcRecExec(r.clone()))),
+            }
+        } else {
+            if rc.plugin_type.is_empty() {
+                return Err("rule has neither tag nor type for exec".into());
+            }
+
+            let factory = self.exec_factories.get(&rc.plugin_type).ok_or_else(
+                || -> Box<dyn std::error::Error + Send + Sync> {
+                    format!("unknown exec type: {}", rc.plugin_type).into()
+                },
+            )?;
+
+            match factory {
+                ExecKind::Simple(f) => NodeExecutor::Simple(f(&rc.args)?),
+                ExecKind::Recursive(f) => NodeExecutor::Recursive(f(&rc.args)?),
+            }
+        };
+
+        if rc.accept_on_response {
+            Ok(match executor {
+                NodeExecutor::Simple(e) => NodeExecutor::Simple(Box::new(AcceptOnResponseExec(e))),
+                NodeExecutor::Recursive(r) => {
+                    NodeExecutor::Recursive(Box::new(AcceptOnResponseRec(r)))
                 }
-            };
-        }
-
-        if rc.plugin_type.is_empty() {
-            return Err("rule has neither tag nor type for exec".into());
-        }
-
-        let factory = self.exec_factories.get(&rc.plugin_type).ok_or_else(
-            || -> Box<dyn std::error::Error + Send + Sync> {
-                format!("unknown exec type: {}", rc.plugin_type).into()
-            },
-        )?;
-
-        match factory {
-            ExecKind::Simple(f) => Ok(NodeExecutor::Simple(f(&rc.args)?)),
-            ExecKind::Recursive(f) => Ok(NodeExecutor::Recursive(f(&rc.args)?)),
+            })
+        } else {
+            Ok(executor)
         }
     }
 
     /// Builds a plugin from its type name and args, then registers it by tag.
     ///
-    /// This is used for non-sequence plugins referenced by `$tag` in sequences.
+    /// This is used for non-sequence plugins referenced by internal `$tag`
+    /// markers in sequences.
     /// Returns true if the plugin was successfully built and registered.
     pub fn build_and_register(
         &mut self,
@@ -315,6 +326,41 @@ impl Matcher for BoxedMatcher {
     }
 }
 
+/// Accepts the query when a simple action transitions it from no response to a
+/// response. This implements the `on_response: accept` rule flag.
+struct AcceptOnResponseExec(Box<dyn Executable>);
+
+#[async_trait::async_trait]
+impl Executable for AcceptOnResponseExec {
+    async fn exec(&self, ctx: &mut crate::context::Context) -> PluginResult<()> {
+        let had_response = ctx.has_response_output();
+        self.0.exec(ctx).await?;
+        if !had_response && ctx.has_response_output() {
+            ctx.accept();
+        }
+        Ok(())
+    }
+}
+
+/// Recursive variant of [`AcceptOnResponseExec`].
+struct AcceptOnResponseRec(Box<dyn RecursiveExecutable>);
+
+#[async_trait::async_trait]
+impl RecursiveExecutable for AcceptOnResponseRec {
+    async fn exec_recursive(
+        &self,
+        ctx: &mut crate::context::Context,
+        next: crate::sequence::ChainWalker,
+    ) -> PluginResult<()> {
+        let had_response = ctx.has_response_output();
+        self.0.exec_recursive(ctx, next).await?;
+        if !had_response && ctx.has_response_output() {
+            ctx.accept();
+        }
+        Ok(())
+    }
+}
+
 /// Combines multiple matchers with OR logic — true if any inner matcher matches.
 struct OrMatcher(Vec<Box<dyn Matcher>>);
 impl Matcher for OrMatcher {
@@ -362,6 +408,20 @@ mod tests {
     impl Matcher for AlwaysTrueMatcher {
         fn match_ctx(&self, _ctx: &Context) -> PluginResult<bool> {
             Ok(true)
+        }
+    }
+
+    struct SetRespExec;
+    #[async_trait]
+    impl Executable for SetRespExec {
+        async fn exec(&self, ctx: &mut Context) -> PluginResult<()> {
+            let question = ctx.question().cloned();
+            let mut resp = Message::response(ctx.query().id, OpCode::Query);
+            if let Some(q) = question {
+                resp.add_query(q);
+            }
+            ctx.set_response(Some(resp));
+            Ok(())
         }
     }
 
@@ -454,5 +514,35 @@ mod tests {
             ..Default::default()
         }];
         assert!(builder.build_chain(&rules).is_err());
+    }
+
+    #[tokio::test]
+    async fn accept_on_response_only_fires_when_a_response_appears() {
+        let mut builder = ChainBuilder::new();
+        builder.register_exec(
+            "set_resp",
+            Box::new(|_: &str| Ok(Box::new(SetRespExec) as Box<dyn Executable>)),
+        );
+        builder.register_exec(
+            "nop",
+            Box::new(|_: &str| Ok(Box::new(SetMarkExec(0)) as Box<dyn Executable>)),
+        );
+
+        let rules = vec![
+            RuleConfig {
+                plugin_type: "nop".into(),
+                ..Default::default()
+            },
+            RuleConfig {
+                plugin_type: "set_resp".into(),
+                accept_on_response: true,
+                ..Default::default()
+            },
+        ];
+        let chain = builder.build_chain(&rules).unwrap();
+        let seq = crate::sequence::Sequence::new(chain);
+        let mut ctx = Context::new(make_query());
+        seq.exec(&mut ctx).await.unwrap();
+        assert!(ctx.is_accepted());
     }
 }

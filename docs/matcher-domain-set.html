@@ -65,18 +65,23 @@
 
     <section>
       <h2 data-i18n="s.usage.t">Usage</h2>
-      <p data-i18n="s.usage.p">Declare as a named plugin, then reference with <code>$tag</code>:</p>
-      <pre><code><span class="tok-punct">-</span> <span class="tok-key">tag</span>: blocklist
-  <span class="tok-key">type</span>: domain_set
-  <span class="tok-key">args</span>:
+      <p data-i18n="s.usage.p">Declare as a named domain set, then reference it from <code>qname</code> by bare name:</p>
+      <pre><code><span class="tok-key">domain_sets</span>:
+  <span class="tok-key">blocklist</span>:
     <span class="tok-key">exps</span>: <span class="tok-punct">[</span><span class="tok-str">"ads.example"</span>, <span class="tok-str">"keyword:tracker"</span><span class="tok-punct">]</span>
     <span class="tok-key">files</span>: <span class="tok-punct">[</span><span class="tok-str">"/etc/redns/blocklist.txt"</span><span class="tok-punct">]</span>
 
-<span class="tok-punct">-</span> <span class="tok-key">tag</span>: main
-  <span class="tok-key">type</span>: sequence
-  <span class="tok-key">args</span>:
-    <span class="tok-punct">-</span> <span class="tok-key">matches</span>: <span class="tok-str">"$blocklist"</span>
-      <span class="tok-key">exec</span>: black_hole 0.0.0.0</code></pre>
+  <span class="tok-key">blocked_now</span>:
+    - <span class="tok-str">ads.example</span>
+    - <span class="tok-str">tracker.example</span>
+
+  <span class="tok-key">private</span>:
+    <span class="tok-key">presets</span>: <span class="tok-punct">[</span><span class="tok-str">private-reverse</span>, <span class="tok-str">local-use</span><span class="tok-punct">]</span>
+
+<span class="tok-key">sequences</span>:
+  <span class="tok-key">main</span>:
+    - <span class="tok-key">when</span>: { <span class="tok-key">qname</span>: blocklist }
+      <span class="tok-key">do</span>: black_hole(0.0.0.0)</code></pre>
     </section>
 
     <section>
@@ -106,6 +111,13 @@
               <td data-i18n="type.list">string or list of strings</td>
               <td data-i18n="dflt.empty">empty</td>
               <td data-i18n="p.files.d">Files with one expression per line; blank lines and <code>#</code> comments are ignored. Useful for sharing blocklists.</td>
+            </tr>
+            <tr>
+              <td><code>presets</code></td>
+              <td data-i18n="common.no">No</td>
+              <td data-i18n="type.list">string or list of strings</td>
+              <td data-i18n="dflt.empty">empty</td>
+              <td>Built-in groups: <code>private-reverse</code> (RFC 1918, loopback, link-local, and ULA reverse zones), <code>local-use</code> (<code>home.arpa</code>, <code>lan</code>, <code>local</code>), or <code>private</code> for both.</td>
             </tr>
           </tbody>
         </table>

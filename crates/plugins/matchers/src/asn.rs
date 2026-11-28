@@ -20,10 +20,10 @@
 //! plugins:
 //!   - type: sequence
 //!     args:
-//!       - exec: $forward
+//!       - exec: forward
 //!       - matches: asn 13335
 //!         exec: use-answer-of www.example.com
-//!       - exec: $forward
+//!       - exec: forward
 //! ```
 //!
 //! `matches: asn 13335` is `true` when at least one A/AAAA answer in the

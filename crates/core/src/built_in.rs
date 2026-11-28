@@ -49,12 +49,7 @@ impl ActionReject {
         let rcode = if s.is_empty() {
             ResponseCode::Refused
         } else {
-            let value =
-                s.parse::<u16>()
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                        format!("reject expects an integer rcode, got '{}': {}", s, e).into()
-                    })?;
-            value.into()
+            crate::config::parse_rcode(s)?.into()
         };
         Ok(Self { rcode })
     }

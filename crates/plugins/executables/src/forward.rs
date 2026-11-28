@@ -67,7 +67,8 @@ fn qname_for_log(query: &Message) -> String {
         .unwrap_or_default()
 }
 
-fn hedge_delay_for(uw: &UpstreamWrapper) -> Duration {    let base_ms = uw.ema_latency() as f64;
+fn hedge_delay_for(uw: &UpstreamWrapper) -> Duration {
+    let base_ms = uw.ema_latency() as f64;
     let base_ms = if base_ms > 0.0 {
         base_ms
     } else {
@@ -212,6 +213,7 @@ fn validate_response(resp: &Message, query: &Message) -> PluginResult<()> {
 
 /// Per-upstream configuration.
 #[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     /// Upstream address (required).
     pub addr: String,
@@ -234,8 +236,11 @@ pub struct UpstreamConfig {
 /// Can be deserialized from YAML (full config) or parsed from a string
 /// (quick-setup: space-separated addresses).
 #[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForwardConfig {
-    #[serde(default)]
+    /// Upstreams may be plain address strings or full maps. Strings inherit
+    /// the forward-level `bootstrap`/`pool_max_idle` defaults.
+    #[serde(default, deserialize_with = "deserialize_upstreams")]
     pub upstreams: Vec<UpstreamConfig>,
     #[serde(default = "default_concurrent")]
     pub concurrent: usize,
@@ -244,6 +249,51 @@ pub struct ForwardConfig {
     /// Optional default idle pool cap for upstream transports.
     #[serde(default)]
     pub pool_max_idle: Option<usize>,
+    /// Default bootstrap DNS server for upstreams that do not set their own.
+    #[serde(default)]
+    pub bootstrap: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum UpstreamEntry {
+    Addr(String),
+    Config(UpstreamConfig),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum UpstreamsField {
+    /// Quick form: whitespace-separated addresses.
+    Text(String),
+    List(Vec<UpstreamEntry>),
+}
+
+fn deserialize_upstreams<'de, D>(deserializer: D) -> Result<Vec<UpstreamConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let field = <UpstreamsField as serde::Deserialize>::deserialize(deserializer)?;
+    let entries = match field {
+        UpstreamsField::Text(text) => text
+            .split_whitespace()
+            .map(|addr| UpstreamEntry::Addr(addr.to_string()))
+            .collect(),
+        UpstreamsField::List(entries) => entries,
+    };
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            UpstreamEntry::Addr(addr) => UpstreamConfig {
+                addr,
+                tag: None,
+                dial_addr: None,
+                bootstrap: None,
+                pool_max_idle: None,
+            },
+            UpstreamEntry::Config(cfg) => cfg,
+        })
+        .collect())
 }
 
 fn default_concurrent() -> usize {
@@ -283,11 +333,18 @@ impl Default for ForwardConfig {
             concurrent: 1,
             subprocess_suffix: None,
             pool_max_idle: None,
+            bootstrap: None,
         }
     }
 }
 
 impl ForwardConfig {
+    /// Returns the bootstrap server for an upstream, falling back to the
+    /// forward-level default.
+    pub fn bootstrap_for<'a>(&'a self, upstream: &'a UpstreamConfig) -> Option<&'a str> {
+        upstream.bootstrap.as_deref().or(self.bootstrap.as_deref())
+    }
+
     /// Deserialize from a YAML string.
     pub fn from_yaml_str(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let cfg: ForwardConfig =
@@ -295,6 +352,25 @@ impl ForwardConfig {
                 format!("forward: invalid YAML args: {e}").into()
             })?;
         Ok(cfg)
+    }
+
+    /// Parses either the YAML map form or the quick space-separated address
+    /// form. A map is any multi-line value, a flow map, or a `key: value`
+    /// pair; everything else is treated as addresses.
+    pub fn from_args(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::default());
+        }
+        let is_quick = !trimmed.contains('\n')
+            && !trimmed.contains(": ")
+            && !trimmed.starts_with('{')
+            && !trimmed.starts_with('-');
+        if is_quick {
+            Ok(Self::from_str_args(trimmed))
+        } else {
+            Self::from_yaml_str(trimmed)
+        }
     }
 
     /// Parse from space-separated addresses (quick-setup / inline).
@@ -314,6 +390,7 @@ impl ForwardConfig {
             concurrent: MAX_CONCURRENT_QUERIES,
             subprocess_suffix: None,
             pool_max_idle: None,
+            bootstrap: None,
         }
     }
 }
@@ -374,7 +451,11 @@ impl SubprocessUpstream {
         let mut child = cmd
             .spawn()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("subprocess: failed to spawn '{}': {e}", current_exe.display()).into()
+                format!(
+                    "subprocess: failed to spawn '{}': {e}",
+                    current_exe.display()
+                )
+                .into()
             })?;
 
         info!(
@@ -553,8 +634,7 @@ impl UpstreamSelector {
         let latency_penalty = latency.powf(LATENCY_EXP);
 
         let error_rate = uw.error_rate();
-        let error_penalty =
-            (1.0 + error_rate * ERROR_PENALTY_MULT).powi(ERROR_PENALTY_EXP);
+        let error_penalty = (1.0 + error_rate * ERROR_PENALTY_MULT).powi(ERROR_PENALTY_EXP);
 
         let streak = uw.consecutive_failures() as f64;
         let streak_penalty = 1.0 + streak * streak * STREAK_PENALTY_MULT;
@@ -627,7 +707,7 @@ impl Forward {
             if let Some(ref da) = ucfg.dial_addr {
                 opts.dial_addr = Some(parse_dial_addr(da, &ucfg.addr)?);
             }
-            opts.bootstrap = ucfg.bootstrap.clone();
+            opts.bootstrap = cfg.bootstrap_for(ucfg).map(str::to_string);
             opts.pool_max_idle = ucfg.pool_max_idle.or(cfg.pool_max_idle);
             let uw = Arc::new(UpstreamWrapper::new(
                 upstream::new_upstream(&ucfg.addr, opts)?,
@@ -655,10 +735,7 @@ impl Forward {
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                     .collect();
-                let socket_path = format!(
-                    "/tmp/redns{safe_suffix}-{}.sock",
-                    std::process::id()
-                );
+                let socket_path = format!("/tmp/redns{safe_suffix}-{}.sock", std::process::id());
                 let sub = SubprocessUpstream::new(suffix, &socket_path)?;
                 let sub_name = format!("subprocess{suffix}");
                 let uw = Arc::new(UpstreamWrapper::new(
@@ -963,6 +1040,7 @@ mod tests {
             concurrent: 1,
             subprocess_suffix: Some("-direct".into()),
             pool_max_idle: None,
+            bootstrap: None,
         };
         let f = Forward::new_impl(cfg, "test", true).unwrap();
         assert_eq!(f.upstreams().len(), 1);
@@ -978,6 +1056,7 @@ mod tests {
             concurrent: 1,
             subprocess_suffix: Some("-direct".into()),
             pool_max_idle: None,
+            bootstrap: None,
         };
         assert!(Forward::new_impl(cfg, "test", true).is_err());
     }
@@ -995,6 +1074,7 @@ mod tests {
             concurrent: 1,
             subprocess_suffix: None,
             pool_max_idle: None,
+            bootstrap: None,
         };
         assert!(Forward::new(cfg, "test").is_ok());
     }
@@ -1010,6 +1090,28 @@ upstreams:
         let cfg = ForwardConfig::from_yaml_str(yaml).unwrap();
         assert_eq!(cfg.pool_max_idle, Some(8));
         assert_eq!(cfg.upstreams[0].pool_max_idle, Some(2));
+    }
+
+    #[test]
+    fn forward_config_accepts_string_upstreams_and_group_bootstrap() {
+        let yaml = r#"
+bootstrap: 223.5.5.5
+upstreams:
+  - https://dns.google/dns-query
+  - addr: tls://dot.sb
+    bootstrap: 1.1.1.1
+"#;
+        let cfg = ForwardConfig::from_yaml_str(yaml).unwrap();
+        assert_eq!(cfg.upstreams.len(), 2);
+        assert_eq!(cfg.upstreams[0].addr, "https://dns.google/dns-query");
+        assert_eq!(cfg.upstreams[0].tag, None);
+        assert_eq!(cfg.bootstrap_for(&cfg.upstreams[0]), Some("223.5.5.5"));
+        assert_eq!(cfg.bootstrap_for(&cfg.upstreams[1]), Some("1.1.1.1"));
+
+        let cfg = ForwardConfig::from_yaml_str("upstreams: \"1.1.1.1 8.8.8.8\"\n").unwrap();
+        assert_eq!(cfg.upstreams.len(), 2);
+        assert_eq!(cfg.upstreams[0].addr, "1.1.1.1");
+        assert_eq!(cfg.upstreams[1].addr, "8.8.8.8");
     }
 
     #[test]
@@ -1041,6 +1143,7 @@ upstreams:
             concurrent: 1,
             subprocess_suffix: None,
             pool_max_idle: None,
+            bootstrap: None,
         };
         let f = Forward::new(cfg, "test").unwrap();
         assert_eq!(f.tag_index.get("google"), Some(&vec![0]));
@@ -1070,6 +1173,7 @@ upstreams:
             concurrent: 1,
             subprocess_suffix: None,
             pool_max_idle: None,
+            bootstrap: None,
         };
         let f = Forward::new(cfg, "test").unwrap();
         let selected = f.select_by_tags(&["google".into()]);
@@ -1124,6 +1228,7 @@ upstreams:
             concurrent: 1,
             subprocess_suffix: None,
             pool_max_idle: None,
+            bootstrap: None,
         };
         assert!(Forward::new(cfg, "test").is_err());
     }

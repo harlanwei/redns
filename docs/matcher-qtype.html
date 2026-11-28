@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title data-i18n="meta.title">qtype — ReDNS documentation</title>
-<meta name="description" content="qtype matcher: match the query type by numeric DNS record type code." />
+<meta name="description" content="qtype matcher: match the query type by DNS record type name or numeric code." />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231d4ed8'/%3E%3Ccircle cx='32' cy='32' r='13' fill='none' stroke='white' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='3' fill='white'/%3E%3C/svg%3E" />
 <link rel="stylesheet" href="style.css" />
 </head>
@@ -52,7 +52,7 @@
     <div class="page-head">
       <h1><code>qtype</code></h1>
       <p class="lead" data-i18n="page.lead">
-        Matches the query type — A, AAAA, MX, and so on — by numeric DNS record type code.
+        Matches the query type — A, AAAA, MX, and so on — by record type name or numeric code.
       </p>
       <div class="badges">
         <span class="badge accent" data-i18n="badge.matcher">matcher</span>
@@ -62,8 +62,9 @@
 
     <section>
       <h2 data-i18n="s.usage.t">Usage</h2>
-      <pre><code><span class="tok-key">matches</span>: <span class="tok-str">qtype 1 28</span>   <span class="tok-comment"># A and AAAA queries</span>
-<span class="tok-key">matches</span>: <span class="tok-str">qtype 15</span>     <span class="tok-comment"># MX queries</span></code></pre>
+      <pre><code><span class="tok-key">matches</span>: <span class="tok-str">qtype A AAAA</span>   <span class="tok-comment"># A and AAAA queries</span>
+<span class="tok-key">matches</span>: <span class="tok-str">qtype MX</span>       <span class="tok-comment"># MX queries</span>
+<span class="tok-key">matches</span>: <span class="tok-str">qtype 1 28</span>     <span class="tok-comment"># numeric form still works</span></code></pre>
     </section>
 
     <section>
@@ -83,7 +84,7 @@
             <tr>
               <td><code>types</code></td>
               <td data-i18n="common.yes">Yes</td>
-              <td data-i18n="type.int">integer (space-separated)</td>
+              <td>string (space-separated names or codes)</td>
               <td>—</td>
               <td data-i18n="p.types.d">DNS record type codes to accept. The matcher fires when the query type is in this set. An empty argument never matches.</td>
             </tr>

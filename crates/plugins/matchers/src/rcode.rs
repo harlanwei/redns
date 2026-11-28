@@ -36,11 +36,12 @@ impl RcodeMatcher {
         Self { allowed }
     }
 
-    /// Parses a space-separated string of integer rcode values.
+    /// Parses space-separated rcode names or numeric values (`SERVFAIL`,
+    /// `NXDOMAIN`, `2`, `3`, ...).
     pub fn from_str_args(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let codes = s
             .split_whitespace()
-            .map(|c| c.parse::<u16>())
+            .map(redns_core::config::parse_rcode)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self::new(codes))
     }
@@ -85,6 +86,23 @@ mod tests {
         let m = RcodeMatcher::new([0]); // NOERROR = 0
         let ctx = make_ctx_with_resp(ResponseCode::NoError);
         assert!(m.match_ctx(&ctx).unwrap());
+    }
+
+    #[test]
+    fn from_named_args() {
+        let m = RcodeMatcher::from_str_args("SERVFAIL NXDOMAIN").unwrap();
+        assert!(
+            m.match_ctx(&make_ctx_with_resp(ResponseCode::ServFail))
+                .unwrap()
+        );
+        assert!(
+            m.match_ctx(&make_ctx_with_resp(ResponseCode::NXDomain))
+                .unwrap()
+        );
+        assert!(
+            !m.match_ctx(&make_ctx_with_resp(ResponseCode::Refused))
+                .unwrap()
+        );
     }
 
     #[test]

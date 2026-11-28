@@ -17,7 +17,26 @@
 
 //! Configuration types for the YAML config layer.
 
+use crate::plugin::PluginResult;
+use indexmap::IndexMap;
 use serde::Deserialize;
+use std::collections::HashSet;
+
+/// Opaque YAML args captured as text for a typed config section.
+///
+/// This keeps the existing plugin factories (`Fn(&str)`) working while the
+/// top-level schema gives the common plugin types dedicated sections.
+#[derive(Debug, Clone, Default)]
+pub struct RawArgs(pub String);
+
+impl<'de> Deserialize<'de> for RawArgs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(RawArgs(value_to_string(deserializer)?))
+    }
+}
 
 /// Top-level redns configuration.
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -26,8 +45,25 @@ pub struct Config {
     pub log: LogConfig,
     #[serde(default)]
     pub include: Vec<String>,
+    /// Legacy/generic plugin list. Prefer the typed sections below for the
+    /// common plugin types; keep this for uncommon and custom plugins.
     #[serde(default)]
     pub plugins: Vec<PluginConfig>,
+    /// Named forwarder groups: `forwarders: { <tag>: <forward args> }`.
+    #[serde(default)]
+    pub forwarders: IndexMap<String, RawArgs>,
+    /// Named domain sets: `domain_sets: { <tag>: <domain_set args> }`.
+    #[serde(default)]
+    pub domain_sets: IndexMap<String, RawArgs>,
+    /// Named caches: `caches: { <tag>: <cache args> }`.
+    #[serde(default)]
+    pub caches: IndexMap<String, RawArgs>,
+    /// Named fallbacks: `fallbacks: { <tag>: { primary: ..., secondary: ... } }`.
+    #[serde(default)]
+    pub fallbacks: IndexMap<String, RawArgs>,
+    /// Named sequences: `sequences: { <tag>: [ <rule>, ... ] }`.
+    #[serde(default)]
+    pub sequences: IndexMap<String, Vec<RuleArgs>>,
     #[serde(default)]
     pub api: ApiConfig,
     #[serde(default)]
@@ -69,8 +105,12 @@ pub struct ServerConfig {
     /// Protocol: "udp", "tcp", or "udp+tcp" (default).
     #[serde(default = "default_protocol")]
     pub protocol: String,
-    /// Listen address (e.g. "0.0.0.0:53").
+    /// Legacy single listen address (e.g. "0.0.0.0:53").
+    #[serde(default)]
     pub addr: String,
+    /// One or more listen addresses. Takes precedence over `addr`.
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub listen: Vec<String>,
     /// Entry sequence tag to use for this server.
     #[serde(default)]
     pub entry: String,
@@ -83,6 +123,22 @@ pub struct ServerConfig {
     /// Optional cap on concurrently in-flight UDP handler tasks.
     #[serde(default)]
     pub udp_max_inflight: Option<usize>,
+}
+
+impl ServerConfig {
+    /// Returns every address this listener should bind.
+    ///
+    /// `listen` wins over the legacy `addr` field. An empty result is a
+    /// configuration error reported by the caller.
+    pub fn addresses(&self) -> Vec<String> {
+        if !self.listen.is_empty() {
+            self.listen.clone()
+        } else if self.addr.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.addr.clone()]
+        }
+    }
 }
 
 fn default_protocol() -> String {
@@ -152,13 +208,174 @@ pub struct DashboardConfig {
 
 /// A rule as written by the user in YAML.
 ///
-/// The `matches` field accepts both a single string and a list of strings.
+/// Both the legacy `matches` + `exec` form and the cleaner `when` + `do` form
+/// are accepted:
+///
+/// ```yaml
+/// - when: { qname: blocked }
+///   do: reject(NXDOMAIN)
+/// - when: { qname: [cn, prefer_cn], qtype: [A, AAAA] }
+///   do: domestic
+/// ```
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RuleArgs {
     #[serde(default, deserialize_with = "string_or_vec")]
     pub matches: Vec<String>,
     #[serde(default)]
     pub exec: String,
+    /// Structured matcher block. Keys AND together; list values OR together.
+    #[serde(default)]
+    pub when: Option<WhenArgs>,
+    /// Action in function-call or bare-name form.
+    #[serde(default, rename = "do")]
+    pub action: Option<String>,
+    /// Accept when this rule newly produces a response.
+    #[serde(default)]
+    pub on_response: Option<String>,
+}
+
+/// The `when:` value: a single matcher string, a list of matcher strings, or a
+/// map from matcher type to arguments.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum WhenArgs {
+    Text(String),
+    List(Vec<String>),
+    Map(IndexMap<String, WhenValue>),
+}
+
+/// A matcher's arguments inside a `when:` map.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum WhenValue {
+    Bool(bool),
+    Int(i64),
+    String(String),
+    List(Vec<WhenScalar>),
+    /// Only used for `not:` and currently limited to one nested matcher.
+    Map(IndexMap<String, WhenValue>),
+}
+
+/// A scalar inside a `when:` list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum WhenScalar {
+    Bool(bool),
+    Int(i64),
+    String(String),
+}
+
+fn scalar_to_string(v: &WhenScalar) -> String {
+    match v {
+        WhenScalar::Bool(b) => b.to_string(),
+        WhenScalar::Int(i) => i.to_string(),
+        WhenScalar::String(s) => s.clone(),
+    }
+}
+
+fn match_from_when_pair(key: &str, value: &WhenValue, reverse: bool) -> PluginResult<MatchConfig> {
+    let (args, value_reverse) = match value {
+        WhenValue::Bool(b) => (String::new(), !*b),
+        WhenValue::Int(i) => (i.to_string(), false),
+        WhenValue::String(s) => (s.clone(), false),
+        WhenValue::List(items) => (
+            items
+                .iter()
+                .map(scalar_to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+            false,
+        ),
+        WhenValue::Map(_) => {
+            return Err(
+                format!("matcher '{key}': nested maps are only supported under 'not'").into(),
+            );
+        }
+    };
+
+    Ok(MatchConfig {
+        tag: String::new(),
+        match_type: key.to_string(),
+        args,
+        reverse: reverse ^ value_reverse,
+    })
+}
+
+/// Parses a structured `when:` value into match directives.
+fn matches_from_when(when: &WhenArgs) -> PluginResult<Vec<MatchConfig>> {
+    match when {
+        WhenArgs::Text(s) => Ok(vec![parse_match(s)]),
+        WhenArgs::List(items) => Ok(items.iter().map(|s| parse_match(s)).collect()),
+        WhenArgs::Map(map) => {
+            let mut matches = Vec::new();
+            for (key, value) in map {
+                if key == "not" {
+                    let mut inner = match value {
+                        WhenValue::String(s) => vec![parse_match(s)],
+                        WhenValue::List(items) if items.len() == 1 => {
+                            vec![parse_match(&scalar_to_string(&items[0]))]
+                        }
+                        WhenValue::Map(m) if m.len() == 1 => {
+                            let (k, v) = m.iter().next().unwrap();
+                            vec![match_from_when_pair(k, v, false)?]
+                        }
+                        _ => {
+                            return Err(
+                                "'not' expects exactly one matcher string, list item, or map entry"
+                                    .into(),
+                            );
+                        }
+                    };
+                    for m in &mut inner {
+                        m.reverse = !m.reverse;
+                    }
+                    matches.extend(inner);
+                } else {
+                    matches.push(match_from_when_pair(key, value, false)?);
+                }
+            }
+            Ok(matches)
+        }
+    }
+}
+
+/// Normalizes `do:` actions into the internal `type args` / `$tag` form.
+///
+/// - `reject(NXDOMAIN)` -> `reject NXDOMAIN`
+/// - `accept(None)` -> `accept`
+/// - `run(cache)` -> internal `$cache` marker
+/// - `drop()` -> `drop_resp`
+fn normalize_action(s: &str) -> PluginResult<String> {
+    let s = s.trim();
+    let Some((name, rest)) = s.split_once('(') else {
+        return Ok(s.to_string());
+    };
+    let name = name.trim();
+    let args = rest
+        .strip_suffix(')')
+        .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("invalid action '{s}': missing closing ')'").into()
+        })?
+        .trim();
+
+    if name == "run" {
+        let tag = args.trim();
+        if tag.is_empty() {
+            return Err("run() requires a plugin name".into());
+        }
+        return Ok(format!("${tag}"));
+    }
+
+    if name == "drop" && (args.is_empty() || args.eq_ignore_ascii_case("none")) {
+        return Ok("drop_resp".to_string());
+    }
+
+    if args.is_empty() || args.eq_ignore_ascii_case("none") {
+        Ok(name.to_string())
+    } else {
+        Ok(format!("{name} {args}"))
+    }
 }
 
 /// Deserializes a YAML value that can be either a string or a list of strings.
@@ -209,6 +426,12 @@ pub struct RuleConfig {
     pub tag: String,
     pub plugin_type: String,
     pub args: String,
+    /// When true, accept the query if this rule transitions it from having no
+    /// response output to having one.
+    pub accept_on_response: bool,
+    /// True when the action was written as a function call (`cache(4096)`),
+    /// so a same-named plugin must not shadow the built-in.
+    pub action_is_call: bool,
 }
 
 /// A parsed match directive.
@@ -220,17 +443,214 @@ pub struct MatchConfig {
     pub reverse: bool,
 }
 
-/// Parses a [`RuleArgs`] into a [`RuleConfig`].
-pub fn parse_rule_args(ra: &RuleArgs) -> RuleConfig {
-    let mut rc = RuleConfig::default();
-    for s in &ra.matches {
-        rc.matches.push(parse_match(s));
+/// Resolves bare plugin names against the namespace that is valid in the
+/// current position:
+///
+/// - `do`/`exec` names come from `forwarders`, `sequences`, `caches`, and
+///   `fallbacks` (the executable namespace).
+/// - `qname` names come from `domain_sets` (the domain-set namespace).
+///
+/// The same name may exist in both namespaces. A bare name that does not match
+/// the applicable namespace is left as a literal matcher argument/action type.
+#[derive(Debug, Clone, Default)]
+pub struct NameResolver {
+    domain_sets: HashSet<String>,
+    execs: HashSet<String>,
+}
+
+impl NameResolver {
+    pub fn add_domain_set(&mut self, name: impl Into<String>) {
+        self.domain_sets.insert(name.into());
     }
-    let (tag, typ, args) = parse_exec(&ra.exec);
+
+    pub fn add_exec(&mut self, name: impl Into<String>) {
+        self.execs.insert(name.into());
+    }
+
+    pub fn has_domain_set(&self, name: &str) -> bool {
+        self.domain_sets.contains(name)
+    }
+
+    pub fn has_exec(&self, name: &str) -> bool {
+        self.execs.contains(name)
+    }
+
+    /// Rewrites bare references in a parsed rule to internal `$tag` markers.
+    ///
+    /// `qname` tokens resolve only against domain sets; actions resolve only
+    /// against executable sections.
+    pub fn resolve_rule(&self, rc: &mut RuleConfig) -> PluginResult<()> {
+        for mc in &mut rc.matches {
+            if !mc.tag.is_empty() {
+                continue;
+            }
+
+            // `when: blocked` / `matches: blocked` — a bare matcher reference.
+            if !mc.match_type.is_empty()
+                && mc.args.is_empty()
+                && self.domain_sets.contains(&mc.match_type)
+            {
+                mc.tag = std::mem::take(&mut mc.match_type);
+                continue;
+            }
+
+            // `qname: cn_domains` / `qname: [cn_domains, example.com]`.
+            if mc.match_type == "qname" {
+                let resolved: Vec<String> = mc
+                    .args
+                    .split_whitespace()
+                    .map(|token| {
+                        if token.starts_with('$') || !self.domain_sets.contains(token) {
+                            token.to_string()
+                        } else {
+                            format!("${token}")
+                        }
+                    })
+                    .collect();
+                mc.args = resolved.join(" ");
+            }
+        }
+
+        // `do: nova` / `exec: nova` — a bare executable reference. A
+        // function call such as `cache(4096)` is a built-in and is never
+        // shadowed by a same-named section.
+        if rc.tag.is_empty() && !rc.action_is_call && self.execs.contains(&rc.plugin_type) {
+            if !rc.args.is_empty() {
+                return Err(
+                    format!("named action '{}' does not take arguments", rc.plugin_type).into(),
+                );
+            }
+            rc.tag = std::mem::take(&mut rc.plugin_type);
+        }
+
+        Ok(())
+    }
+}
+
+fn legacy_ref_error() -> Box<dyn std::error::Error + Send + Sync> {
+    "the '$' prefix is no longer supported; use a bare plugin name".into()
+}
+
+/// Rejects the old `$name` marker in user-written rules.
+fn contains_legacy_ref(s: &str) -> bool {
+    s.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '[' | ']'))
+        .any(|token| token.trim_start_matches('!').starts_with('$'))
+}
+
+fn reject_legacy_when(when: &WhenArgs) -> PluginResult<()> {
+    match when {
+        WhenArgs::Text(s) => {
+            if contains_legacy_ref(s) {
+                return Err(legacy_ref_error());
+            }
+        }
+        WhenArgs::List(items) => {
+            if items.iter().any(|s| contains_legacy_ref(s)) {
+                return Err(legacy_ref_error());
+            }
+        }
+        WhenArgs::Map(map) => {
+            for (key, value) in map {
+                if key.starts_with('$') {
+                    return Err(legacy_ref_error());
+                }
+                reject_legacy_when_value(value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_legacy_when_value(value: &WhenValue) -> PluginResult<()> {
+    match value {
+        WhenValue::String(s) => {
+            if contains_legacy_ref(s) {
+                return Err(legacy_ref_error());
+            }
+        }
+        WhenValue::List(items) => {
+            if items
+                .iter()
+                .any(|item| contains_legacy_ref(&scalar_to_string(item)))
+            {
+                return Err(legacy_ref_error());
+            }
+        }
+        WhenValue::Map(map) => {
+            for (key, value) in map {
+                if key.starts_with('$') {
+                    return Err(legacy_ref_error());
+                }
+                reject_legacy_when_value(value)?;
+            }
+        }
+        WhenValue::Bool(_) | WhenValue::Int(_) => {}
+    }
+    Ok(())
+}
+
+/// Parses a [`RuleArgs`] into a [`RuleConfig`].
+///
+/// Supports both the legacy `matches`/`exec` form and the structured
+/// `when`/`do` form. Mixing the two forms in one rule is rejected so there is
+/// no ambiguity about which one wins.
+pub fn parse_rule_args(ra: &RuleArgs) -> PluginResult<RuleConfig> {
+    if ra.when.is_some() && !ra.matches.is_empty() {
+        return Err("rule has both 'when' and 'matches'; use one form".into());
+    }
+    if ra.action.is_some() && !ra.exec.trim().is_empty() {
+        return Err("rule has both 'do' and 'exec'; use one form".into());
+    }
+
+    if ra.matches.iter().any(|s| contains_legacy_ref(s)) {
+        return Err(legacy_ref_error());
+    }
+    if let Some(when) = &ra.when {
+        reject_legacy_when(when)?;
+    }
+
+    let mut rc = RuleConfig::default();
+    rc.matches = if let Some(when) = &ra.when {
+        matches_from_when(when)?
+    } else {
+        ra.matches.iter().map(|s| parse_match(s)).collect()
+    };
+
+    let raw_action = ra.action.as_deref().unwrap_or(ra.exec.as_str()).trim();
+    if raw_action.is_empty() {
+        return Err("rule has no action ('do' or 'exec')".into());
+    }
+    if contains_legacy_ref(raw_action) {
+        return Err(legacy_ref_error());
+    }
+    rc.action_is_call = raw_action.contains('(');
+    let action = normalize_action(raw_action)?;
+    let (tag, typ, args) = parse_exec(&action);
     rc.tag = tag;
     rc.plugin_type = typ;
     rc.args = args;
-    rc
+
+    // A structured `when` rule implicitly accepts when its action newly
+    // produces a response. Set `on_response: continue` to opt out.
+    rc.accept_on_response = match ra.on_response.as_deref().map(str::trim) {
+        None | Some("") => ra.when.is_some(),
+        Some(v) if v.eq_ignore_ascii_case("accept") || v.eq_ignore_ascii_case("true") => true,
+        Some(v)
+            if v.eq_ignore_ascii_case("continue")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("none")
+                || v.eq_ignore_ascii_case("never") =>
+        {
+            false
+        }
+        Some(v) => {
+            return Err(
+                format!("invalid on_response '{v}': expected 'accept' or 'continue'").into(),
+            );
+        }
+    };
+
+    Ok(rc)
 }
 
 /// Parses a match string like `"!$my_matcher args"` or `"qtype 1 28"`.
@@ -240,7 +660,7 @@ pub fn parse_match(s: &str) -> MatchConfig {
     let (s, reverse) = trim_prefix_field(s, "!");
     mc.reverse = reverse;
 
-    let (prefix, args) = s.split_once(' ').unwrap_or((s, ""));
+    let (prefix, args) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
     mc.args = args.trim().to_string();
 
     if let Some(tag) = prefix.strip_prefix('$') {
@@ -251,10 +671,10 @@ pub fn parse_match(s: &str) -> MatchConfig {
     mc
 }
 
-/// Parses an exec string like `"$forward_google"` or `"reject 5"`.
+/// Parses an internal exec string like `"$forward_google"` or `"reject 5"`.
 pub fn parse_exec(s: &str) -> (String, String, String) {
     let s = s.trim();
-    let (prefix, args) = s.split_once(' ').unwrap_or((s, ""));
+    let (prefix, args) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
     let args = args.trim().to_string();
 
     if let Some(tag) = prefix.strip_prefix('$') {
@@ -262,6 +682,69 @@ pub fn parse_exec(s: &str) -> (String, String, String) {
     } else {
         (String::new(), prefix.to_string(), args)
     }
+}
+
+/// Parses a named or numeric DNS response code.
+pub fn parse_rcode(s: &str) -> PluginResult<u16> {
+    use hickory_proto::op::ResponseCode;
+
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty rcode".into());
+    }
+    if let Ok(value) = s.parse::<u16>() {
+        return Ok(value);
+    }
+
+    let normalized = s.to_ascii_uppercase().replace(['-', '_'], "");
+    let code = match normalized.as_str() {
+        "NOERROR" => ResponseCode::NoError,
+        "FORMERR" | "FORMATERROR" => ResponseCode::FormErr,
+        "SERVFAIL" | "SERVERFAILURE" => ResponseCode::ServFail,
+        "NXDOMAIN" | "NONEXISTENTDOMAIN" => ResponseCode::NXDomain,
+        "NOTIMP" | "NOTIMPL" => ResponseCode::NotImp,
+        "REFUSED" => ResponseCode::Refused,
+        "YXDOMAIN" => ResponseCode::YXDomain,
+        "YXRRSET" => ResponseCode::YXRRSet,
+        "NXRRSET" => ResponseCode::NXRRSet,
+        "NOTAUTH" => ResponseCode::NotAuth,
+        "NOTZONE" => ResponseCode::NotZone,
+        "BADVERS" => ResponseCode::BADVERS,
+        "BADSIG" => ResponseCode::BADSIG,
+        "BADKEY" => ResponseCode::BADKEY,
+        "BADTIME" => ResponseCode::BADTIME,
+        "BADMODE" => ResponseCode::BADMODE,
+        "BADNAME" => ResponseCode::BADNAME,
+        "BADALG" => ResponseCode::BADALG,
+        "BADTRUNC" => ResponseCode::BADTRUNC,
+        "BADCOOKIE" => ResponseCode::BADCOOKIE,
+        _ => {
+            return Err(format!(
+                "unknown rcode '{s}'; expected a number or a name such as NOERROR, SERVFAIL, NXDOMAIN, or REFUSED"
+            )
+            .into());
+        }
+    };
+    Ok(u16::from(code))
+}
+
+/// Parses a named or numeric DNS record type.
+pub fn parse_record_type(s: &str) -> PluginResult<u16> {
+    use hickory_proto::rr::RecordType;
+
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty record type".into());
+    }
+    if let Ok(value) = s.parse::<u16>() {
+        return Ok(value);
+    }
+    let record_type = s.to_ascii_uppercase().parse::<RecordType>().map_err(
+        |e| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("unknown record type '{s}': {e}").into()
+        },
+    )?;
+    Ok(u16::from(record_type))
 }
 
 /// Deserializes a YAML string into a concrete type.
@@ -401,11 +884,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_match_tag_with_reverse() {
-        let mc = parse_match("! $my_matcher some_args");
+    fn parse_match_type_with_reverse() {
+        let mc = parse_match("! qname example.com");
         assert!(mc.reverse);
-        assert_eq!(mc.tag, "my_matcher");
-        assert_eq!(mc.args, "some_args");
+        assert_eq!(mc.match_type, "qname");
+        assert_eq!(mc.args, "example.com");
     }
 
     #[test]
@@ -416,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_exec_tag() {
+    fn parse_exec_internal_tag() {
         let (tag, typ, args) = parse_exec("$forward_google");
         assert_eq!(tag, "forward_google");
         assert!(typ.is_empty());
@@ -435,15 +918,273 @@ mod tests {
     fn parse_rule_args_full() {
         let ra = RuleArgs {
             matches: vec!["qtype 1".to_string(), "!has_resp".to_string()],
-            exec: "$forward".to_string(),
+            exec: "accept".to_string(),
+            ..Default::default()
         };
-        let rc = parse_rule_args(&ra);
+        let rc = parse_rule_args(&ra).unwrap();
         assert_eq!(rc.matches.len(), 2);
         assert_eq!(rc.matches[0].match_type, "qtype");
         assert_eq!(rc.matches[0].args, "1");
         assert!(rc.matches[1].reverse);
         assert_eq!(rc.matches[1].match_type, "has_resp");
-        assert_eq!(rc.tag, "forward");
+        assert_eq!(rc.plugin_type, "accept");
+        assert!(!rc.accept_on_response);
+    }
+
+    #[test]
+    fn legacy_dollar_refs_are_rejected() {
+        for yaml in [
+            "do: $cache\n",
+            "when: { qname: $blocked }\ndo: accept\n",
+            "when: $blocked\ndo: accept\n",
+            "when: { qname: [\"!$blocked\"] }\ndo: accept\n",
+            "exec: $forward\n",
+            "do: run($cache)\n",
+        ] {
+            let ra: RuleArgs = serde_saphyr::from_str(yaml).unwrap();
+            assert!(parse_rule_args(&ra).is_err(), "accepted legacy ref: {yaml}");
+        }
+    }
+
+    #[test]
+    fn when_defaults_to_accept_on_response() {
+        let ra: RuleArgs =
+            serde_saphyr::from_str("when: { qname: example.com }\ndo: forward\n").unwrap();
+        let rc = parse_rule_args(&ra).unwrap();
+        assert!(rc.accept_on_response);
+
+        let ra: RuleArgs = serde_saphyr::from_str(
+            "when: { qname: example.com }\ndo: forward\non_response: continue\n",
+        )
+        .unwrap();
+        let rc = parse_rule_args(&ra).unwrap();
+        assert!(!rc.accept_on_response);
+    }
+
+    #[test]
+    fn name_resolver_uses_the_right_namespace() {
+        let mut resolver = NameResolver::default();
+        resolver.add_domain_set("dual");
+        resolver.add_domain_set("cn");
+        resolver.add_exec("dual");
+        resolver.add_exec("main");
+
+        let ra: RuleArgs =
+            serde_saphyr::from_str("when: { qname: [dual, example.com, cn] }\ndo: dual\n").unwrap();
+        let mut rc = parse_rule_args(&ra).unwrap();
+        resolver.resolve_rule(&mut rc).unwrap();
+        assert_eq!(rc.matches[0].args, "$dual example.com $cn");
+        assert_eq!(rc.tag, "dual");
+        assert!(rc.plugin_type.is_empty());
+
+        let ra: RuleArgs = serde_saphyr::from_str("do: main\n").unwrap();
+        let mut rc = parse_rule_args(&ra).unwrap();
+        resolver.resolve_rule(&mut rc).unwrap();
+        assert_eq!(rc.tag, "main");
+    }
+
+    #[test]
+    fn name_resolver_does_not_cross_namespaces() {
+        let mut resolver = NameResolver::default();
+        resolver.add_exec("only_forwarder");
+
+        let ra: RuleArgs =
+            serde_saphyr::from_str("when: { qname: only_forwarder }\ndo: accept\n").unwrap();
+        let mut rc = parse_rule_args(&ra).unwrap();
+        resolver.resolve_rule(&mut rc).unwrap();
+        // Not a domain set, so it stays a literal qname expression.
+        assert_eq!(rc.matches[0].args, "only_forwarder");
+        assert!(rc.matches[0].tag.is_empty());
+    }
+
+    #[test]
+    fn name_resolver_rejects_arguments_on_named_actions() {
+        let mut resolver = NameResolver::default();
+        resolver.add_exec("main");
+        let ra: RuleArgs = serde_saphyr::from_str("do: main extra\n").unwrap();
+        let mut rc = parse_rule_args(&ra).unwrap();
+        assert!(resolver.resolve_rule(&mut rc).is_err());
+    }
+
+    #[test]
+    fn function_calls_are_not_shadowed_by_named_plugins() {
+        let mut resolver = NameResolver::default();
+        resolver.add_exec("cache");
+        let ra: RuleArgs = serde_saphyr::from_str("do: cache(4096)\n").unwrap();
+        let mut rc = parse_rule_args(&ra).unwrap();
+        resolver.resolve_rule(&mut rc).unwrap();
+        assert!(rc.tag.is_empty());
+        assert_eq!(rc.plugin_type, "cache");
+        assert_eq!(rc.args, "4096");
+    }
+
+    #[test]
+    fn bare_matcher_name_resolves_to_tag() {
+        let mut resolver = NameResolver::default();
+        resolver.add_domain_set("blocked");
+        let ra: RuleArgs = serde_saphyr::from_str("when: blocked\ndo: reject\n").unwrap();
+        let mut rc = parse_rule_args(&ra).unwrap();
+        resolver.resolve_rule(&mut rc).unwrap();
+        assert_eq!(rc.matches[0].tag, "blocked");
+        assert!(rc.matches[0].match_type.is_empty());
+    }
+
+    #[test]
+    fn parse_rule_args_when_do() {
+        let ra: RuleArgs = serde_saphyr::from_str(
+            r#"
+when:
+  qname: [cn, prefer_cn]
+  qtype: [A, AAAA]
+do: reject(NXDOMAIN)
+on_response: accept
+"#,
+        )
+        .unwrap();
+        let rc = parse_rule_args(&ra).unwrap();
+        assert_eq!(rc.matches.len(), 2);
+        assert_eq!(rc.matches[0].match_type, "qname");
+        assert_eq!(rc.matches[0].args, "cn prefer_cn");
+        assert_eq!(rc.matches[1].match_type, "qtype");
+        assert_eq!(rc.matches[1].args, "A AAAA");
+        assert_eq!(rc.plugin_type, "reject");
+        assert_eq!(rc.args, "NXDOMAIN");
+        assert!(rc.accept_on_response);
+    }
+
+    #[test]
+    fn parse_rule_args_when_bool_and_not() {
+        let ra: RuleArgs = serde_saphyr::from_str(
+            r#"
+when:
+  has_resp: true
+  not:
+    qname: blocked
+do: accept()
+"#,
+        )
+        .unwrap();
+        let rc = parse_rule_args(&ra).unwrap();
+        assert_eq!(rc.matches.len(), 2);
+        assert_eq!(rc.matches[0].match_type, "has_resp");
+        assert!(!rc.matches[0].reverse);
+        assert_eq!(rc.matches[1].match_type, "qname");
+        assert_eq!(rc.matches[1].args, "blocked");
+        assert!(rc.matches[1].reverse);
+        assert_eq!(rc.plugin_type, "accept");
+    }
+
+    #[test]
+    fn parse_rule_args_run_and_drop() {
+        let ra: RuleArgs = serde_saphyr::from_str("do: run(process_cache)\n").unwrap();
+        let rc = parse_rule_args(&ra).unwrap();
+        assert_eq!(rc.tag, "process_cache");
+
+        let ra: RuleArgs = serde_saphyr::from_str("do: drop()\n").unwrap();
+        let rc = parse_rule_args(&ra).unwrap();
+        assert_eq!(rc.plugin_type, "drop_resp");
+
+        let ra: RuleArgs = serde_saphyr::from_str("do: accept(None)\n").unwrap();
+        let rc = parse_rule_args(&ra).unwrap();
+        assert_eq!(rc.plugin_type, "accept");
+        assert!(rc.args.is_empty());
+    }
+
+    #[test]
+    fn parse_rule_args_rejects_mixed_forms() {
+        let ra: RuleArgs = serde_saphyr::from_str(
+            "matches: qname example.com\nexec: accept\nwhen: { has_resp: true }\n",
+        )
+        .unwrap();
+        assert!(parse_rule_args(&ra).is_err());
+    }
+
+    #[test]
+    fn parse_match_splits_on_tabs() {
+        let mc = parse_match("qname\texample.com");
+        assert_eq!(mc.match_type, "qname");
+        assert_eq!(mc.args, "example.com");
+    }
+
+    #[test]
+    fn parse_named_rcodes_and_types() {
+        use hickory_proto::op::ResponseCode;
+        use hickory_proto::rr::RecordType;
+
+        assert_eq!(
+            parse_rcode("NXDOMAIN").unwrap(),
+            u16::from(ResponseCode::NXDomain)
+        );
+        assert_eq!(
+            parse_rcode("server-failure").unwrap(),
+            u16::from(ResponseCode::ServFail)
+        );
+        assert_eq!(parse_rcode("3").unwrap(), 3);
+        assert!(parse_rcode("no-such-code").is_err());
+
+        assert_eq!(
+            parse_record_type("AAAA").unwrap(),
+            u16::from(RecordType::AAAA)
+        );
+        assert_eq!(
+            parse_record_type("aaaa").unwrap(),
+            u16::from(RecordType::AAAA)
+        );
+        assert_eq!(parse_record_type("28").unwrap(), 28);
+        assert!(parse_record_type("NOTATYPE").is_err());
+    }
+
+    #[test]
+    fn parses_typed_sections() {
+        let cfg: Config = serde_saphyr::from_str(
+            r#"
+forwarders:
+  nova:
+    concurrent: 3
+    bootstrap: 223.5.5.5
+    upstreams:
+      - https://dns.example/dns-query
+      - 1.1.1.1
+domain_sets:
+  blocked:
+    - ads.example
+    - tracker.example
+  cn:
+    files: /etc/redns/direct-list.txt
+caches:
+  process_cache:
+    size: 4096
+fallbacks:
+  fallback:
+    primary: main
+    secondary: foreign
+sequences:
+  main:
+    - when: { qname: blocked }
+      do: reject(NXDOMAIN)
+servers:
+  - listen: ["0.0.0.0:53", "[::]:53"]
+    entry: main
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.forwarders.len(), 1);
+        assert!(cfg.forwarders["nova"].0.contains("concurrent"));
+        assert_eq!(cfg.domain_sets.len(), 2);
+        assert!(cfg.domain_sets["blocked"].0.contains("ads.example"));
+        assert_eq!(cfg.sequences["main"].len(), 1);
+        assert_eq!(cfg.servers[0].addresses().len(), 2);
+    }
+
+    #[test]
+    fn server_accepts_legacy_addr_and_listen() {
+        let cfg: Config = serde_saphyr::from_str(
+            "servers:\n  - addr: \"127.0.0.1:53\"\n    entry: main\n  - listen: \"0.0.0.0:53\"\n    entry: main\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.servers[0].addresses(), vec!["127.0.0.1:53"]);
+        assert_eq!(cfg.servers[1].addresses(), vec!["0.0.0.0:53"]);
     }
 
     #[test]
@@ -451,8 +1192,7 @@ mod tests {
         let cfg: Config = serde_saphyr::from_str("asn_db: /etc/redns/origin-asn.mmdb\n").unwrap();
         assert_eq!(cfg.asn_db, vec!["/etc/redns/origin-asn.mmdb".to_string()]);
 
-        let cfg: Config =
-            serde_saphyr::from_str("asn_db:\n  - a.mmdb\n  - b.mmdb\n").unwrap();
+        let cfg: Config = serde_saphyr::from_str("asn_db:\n  - a.mmdb\n  - b.mmdb\n").unwrap();
         assert_eq!(cfg.asn_db, vec!["a.mmdb".to_string(), "b.mmdb".to_string()]);
     }
 

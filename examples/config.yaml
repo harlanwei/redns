@@ -1,0 +1,95 @@
+# ReDNS example configuration using the typed section format.
+#
+# Equivalent to the legacy `plugins: [{ tag, type, args }]` list, but with the
+# common plugin types promoted to top-level sections. Names are the map keys;
+# `qname` resolves domain sets and `do` resolves executables.
+
+log:
+  level: info
+  # file: /var/log/redns.log
+
+api:
+  http: "127.0.0.1:8775"
+
+dashboard:
+  http: "127.0.0.1:8776"
+  static_dir: /etc/redns/dist
+
+forwarders:
+  # Shared defaults apply to every upstream that does not override them.
+  # A group-level `bootstrap: "1.1.1.1"` would also work for hostname-based
+  # DoH/DoT upstreams.
+  google:
+    concurrent: 2
+    upstreams:
+      - "https://8.8.8.8/dns-query"
+      - "tls://8.8.8.8:853"
+      - "8.8.4.4"
+
+  cloudflare:
+    concurrent: 2
+    upstreams:
+      - "https://1.1.1.1/dns-query"
+      - "quic://1.1.1.1:853"
+
+  domestic:
+    concurrent: 2
+    upstreams:
+      - "202.96.128.86"
+      - "202.96.134.33"
+
+domain_sets:
+  cn:
+    files: /etc/redns/direct-list.txt
+
+  blocklist:
+    - "ads.example"
+    - "tracker.example"
+    - 'regexp:^.*pcdn.*\.example$'
+
+  # RFC 1918/loopback/link-local/ULA reverse zones plus home.arpa/lan/local.
+  private_ptr:
+    presets: [private-reverse, local-use]
+
+caches:
+  process_cache:
+    size: 65536
+    cache_file: /var/lib/redns/cache.bin
+    dump_interval: 300
+    optimistic_ttl: 30
+
+fallbacks:
+  resolver:
+    primary: main_upstreams
+    secondary: cloudflare
+    threshold: 800
+
+sequences:
+  handle_private:
+    - do: forward(127.0.0.1:5054)
+    - do: accept
+
+  main_upstreams:
+    - do: process_cache
+      on_response: accept
+    - do: google
+      on_response: accept
+
+  main:
+    - when: { qname: private_ptr }
+      do: handle_private
+
+    - when: { qname: blocklist, qtype: [A, AAAA] }
+      do: reject(NXDOMAIN)
+
+    - when: { qname: blocklist }
+      do: reject(REFUSED)
+
+    - when: { qname: cn }
+      do: domestic
+
+    - do: resolver
+
+servers:
+  - listen: ["0.0.0.0:53", "[::]:53"]
+    entry: main

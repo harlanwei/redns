@@ -37,6 +37,7 @@ pub struct Fallback {
 
 /// YAML args for fallback plugin.
 #[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FallbackArgs {
     /// Tag of primary executable.
     pub primary: String,
