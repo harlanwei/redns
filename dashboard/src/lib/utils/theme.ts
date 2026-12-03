@@ -1,10 +1,10 @@
 /**
  * Global theme state for the dashboard.
  *
- * Uses a Svelte 5 module-level `$state` rune so any component that imports
- * `theme` reacts to changes. The `.svelte.ts` extension is required for runes
- * in a non-component module.
+ * A module-level Solid signal: any component that imports `theme` reacts to
+ * changes.
  */
+import { createSignal } from "solid-js";
 
 export type Theme = "light" | "dark";
 
@@ -23,14 +23,16 @@ function readStoredTheme(): Theme {
   return "light";
 }
 
-function applyTheme(theme: Theme) {
+function applyTheme(value: Theme) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  root.classList.toggle("dark", theme === "dark");
-  root.style.colorScheme = theme;
+  root.classList.toggle("dark", value === "dark");
+  root.style.colorScheme = value;
 }
 
-export const theme = $state<{ value: Theme }>({ value: "light" });
+const [theme, setTheme] = createSignal<Theme>("light");
+
+export { theme };
 
 let initialized = false;
 
@@ -38,8 +40,9 @@ let initialized = false;
 export function initTheme() {
   if (initialized) return;
   initialized = true;
-  theme.value = readStoredTheme();
-  applyTheme(theme.value);
+  const value = readStoredTheme();
+  setTheme(value);
+  applyTheme(value);
   if (typeof document !== "undefined") {
     document.documentElement.classList.add("ready");
   }
@@ -47,11 +50,12 @@ export function initTheme() {
 
 /** Toggles between light and dark, persisting the choice. */
 export function toggleTheme() {
-  theme.value = theme.value === "dark" ? "light" : "dark";
-  applyTheme(theme.value);
+  const value = theme() === "dark" ? "light" : "dark";
+  setTheme(value);
+  applyTheme(value);
   if (typeof localStorage !== "undefined") {
     try {
-      localStorage.setItem(STORAGE_KEY, theme.value);
+      localStorage.setItem(STORAGE_KEY, value);
     } catch {
       /* ignore storage failures (private mode, etc.) */
     }

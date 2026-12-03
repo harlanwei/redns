@@ -3,7 +3,11 @@
  * palette / keyboard shortcuts, so "toggle live tail" or "toggle auto-refresh"
  * can be driven from anywhere in the app.
  */
-export const viewFlags = $state({
+import { createSignal } from 'solid-js';
+
+const [viewFlags, setViewFlags] = createSignal({
   autoRefresh: false,
   tailMode: false,
 });
+
+export { viewFlags, setViewFlags };

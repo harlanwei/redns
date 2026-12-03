@@ -6,6 +6,7 @@
  * Format: `#/<tab>?q=…&page=…&size=…&range=…&sort=…&dir=…`
  * Only non-default values are written to keep URLs short.
  */
+import { createSignal } from 'solid-js';
 import type { TabId, TimeRange } from '../types/dashboard';
 
 const VALID_TABS: TabId[] = ['logs', 'clients', 'cache', 'upstreams'];
@@ -68,20 +69,22 @@ function parseHash(): RouteState {
   };
 }
 
-export const route = $state<RouteState>(parseHash());
+const [route, setRoute] = createSignal<RouteState>(parseHash());
 
-function serialize(): string {
+export { route };
+
+function serialize(current: RouteState): string {
   const params = new URLSearchParams();
-  if (route.q) params.set('q', route.q);
-  if (route.page !== DEFAULTS.page) params.set('page', String(route.page));
-  if (route.size !== DEFAULTS.size) params.set('size', String(route.size));
-  if (route.range !== DEFAULTS.range) params.set('range', route.range);
-  if (route.tab === 'upstreams') {
-    if (route.sort !== DEFAULTS.sort) params.set('sort', route.sort);
-    if (route.dir !== DEFAULTS.dir) params.set('dir', route.dir);
+  if (current.q) params.set('q', current.q);
+  if (current.page !== DEFAULTS.page) params.set('page', String(current.page));
+  if (current.size !== DEFAULTS.size) params.set('size', String(current.size));
+  if (current.range !== DEFAULTS.range) params.set('range', current.range);
+  if (current.tab === 'upstreams') {
+    if (current.sort !== DEFAULTS.sort) params.set('sort', current.sort);
+    if (current.dir !== DEFAULTS.dir) params.set('dir', current.dir);
   }
   const qs = params.toString();
-  return `#/${route.tab}${qs ? `?${qs}` : ''}`;
+  return `#/${current.tab}${qs ? `?${qs}` : ''}`;
 }
 
 function sameState(a: RouteState, b: RouteState): boolean {
@@ -98,9 +101,10 @@ function sameState(a: RouteState, b: RouteState): boolean {
 
 /** Merge a partial update into the route and reflect it in the URL hash. */
 export function navigate(patch: Partial<RouteState>) {
-  Object.assign(route, patch);
+  const next = { ...route(), ...patch };
+  setRoute(next);
   if (typeof window === 'undefined') return;
-  const target = serialize();
+  const target = serialize(next);
   if (window.location.hash !== target) {
     window.location.hash = target;
   }
@@ -117,10 +121,10 @@ export function initRouter() {
     // Ignore in-page anchors (e.g. the skip link) — only '#/…' is a route.
     if (raw && !raw.startsWith('#/')) return;
     const next = parseHash();
-    if (!sameState(next, route)) Object.assign(route, next);
+    if (!sameState(next, route())) setRoute(next);
   });
   // Normalize the hash on first load so the current view is immediately shareable.
-  const target = serialize();
+  const target = serialize(route());
   if (window.location.hash !== target) {
     window.history.replaceState(null, '', target);
   }

@@ -199,7 +199,7 @@ rednsI18nAdd({
     "dashboard": {
       "meta.title": "仪表盘与 API — ReDNS 文档",
       "page.title": "仪表盘与 API",
-      "page.lead": "一个由 ReDNS 自身托管的 Svelte 单页应用：实时查询日志、客户端统计、缓存查看器、上游健康与慢查询检测。",
+      "page.lead": "一个由 ReDNS 自身托管、使用 SolidJS 与 Vercel UI SDK 构建的单页应用：实时查询日志、客户端统计、缓存查看器、上游健康与慢查询检测。",
       "s.enable.t": "启用仪表盘",
       "s.enable.p1": "先编译一次前端（需要 <code>pnpm</code>）：",
       "s.enable.p2": "然后在配置中启用：",
